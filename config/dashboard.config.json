@@ -1,5 +1,5 @@
 {
-  "units": "F",
+  "units": "C",
   "timeFormat": "12h",
   "idleResetSeconds": 60,
   "nightMode": {
@@ -66,14 +66,14 @@
     "currencies": ["EUR", "CNY", "JPY", "GBP", "SGD", "AUD"]
   },
   "cities": [
-    {
-      "id": "sunnyvale",
-      "name": "Sunnyvale",
-      "region": "CA",
-      "lat": 37.3688,
-      "lon": -122.0363,
-      "timezone": "America/Los_Angeles"
-    },
+{
+  "id": "busan",
+  "name": "Busan",
+  "region": "Korea",
+  "lat": 35.1796,
+  "lon": 129.0756,
+  "timezone": "Asia/Seoul"
+},
     {
       "id": "los-angeles",
       "name": "Los Angeles",
@@ -133,27 +133,17 @@
   ],
   "stocks": {
     "defaultRange": "1d",
-    "symbols": [
-      { "symbol": "GOOG", "label": "GOOG", "name": "Alphabet", "format": "currency" },
-      { "symbol": "NVDA", "label": "NVDA", "name": "NVIDIA", "format": "currency" },
-      { "symbol": "AAPL", "label": "AAPL", "name": "Apple", "format": "currency" },
-      { "symbol": "MSFT", "label": "MSFT", "name": "Microsoft", "format": "currency" },
-      { "symbol": "AMZN", "label": "AMZN", "name": "Amazon", "format": "currency" },
-      { "symbol": "META", "label": "META", "name": "Meta", "format": "currency" },
-      { "symbol": "TSLA", "label": "TSLA", "name": "Tesla", "format": "currency" },
-      { "symbol": "TSM", "label": "TSM", "name": "TSMC", "format": "currency" },
-      { "symbol": "AMD", "label": "AMD", "name": "AMD", "format": "currency" },
-      { "symbol": "NFLX", "label": "NFLX", "name": "Netflix", "format": "currency" },
-      { "symbol": "ANT", "label": "ANT", "name": "Anthropic", "format": "currency" },
-      { "symbol": "SPCX", "label": "SPCX", "name": "SpaceX", "format": "currency" },
-      { "symbol": "^GSPC", "label": "S&P 500", "name": "S&P 500 Index", "format": "points" },
-      { "symbol": "^IXIC", "label": "NASDAQ", "name": "NASDAQ Composite", "format": "points" },
-      { "symbol": "^DJI", "label": "Dow", "name": "Dow Jones", "format": "points" },
-      { "symbol": "^TNX", "label": "10Y Bond", "name": "US 10Y Treasury Yield", "format": "yield" },
-      { "symbol": "BTC-USD", "label": "BTC", "name": "Bitcoin", "format": "currency" },
-      { "symbol": "GC=F", "label": "Gold", "name": "Gold Futures", "format": "currency" },
-      { "symbol": "SI=F", "label": "Silver", "name": "Silver Futures", "format": "currency" },
-      { "symbol": "CL=F", "label": "Oil", "name": "WTI Crude Oil", "format": "currency" }
-    ]
+   "symbols": [
+  { "symbol": "KRW=X", "label": "USD/KRW", "name": "USD/KRW Exchange Rate", "format": "currency" },
+  { "symbol": "JPYKRW=X", "label": "JPY/KRW", "name": "JPY/KRW Exchange Rate", "format": "currency" },
+  { "symbol": "EURKRW=X", "label": "EUR/KRW", "name": "EUR/KRW Exchange Rate", "format": "currency" },
+  { "symbol": "^KS11", "label": "KOSPI", "name": "KOSPI Index", "format": "number" },
+  { "symbol": "^KQ11", "label": "KOSDAQ", "name": "KOSDAQ Index", "format": "number" },
+  { "symbol": "005930.KS", "label": "005930", "name": "Samsung Electronics", "format": "currency" },
+  { "symbol": "000660.KS", "label": "000660", "name": "SK Hynix", "format": "currency" },
+  { "symbol": "373220.KS", "label": "373220", "name": "LG Energy Solution", "format": "currency" },
+  { "symbol": "035420.KS", "label": "035420", "name": "NAVER", "format": "currency" },
+  { "symbol": "035720.KS", "label": "035720", "name": "Kakao", "format": "currency" }
+]
   }
 }
