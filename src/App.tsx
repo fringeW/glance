@@ -55,6 +55,73 @@ interface GpsCoords {
   lon: number;
 }
 
+type GpsStatus = 'idle' | 'locating' | 'ok' | 'denied' | 'error';
+
+var FALLBACK_CITY_COORDS: { [key: string]: GpsCoords } = {
+  busan: { lat: 35.1796, lon: 129.0756 },
+  '부산': { lat: 35.1796, lon: 129.0756 },
+  yangsan: { lat: 35.342, lon: 129.0336 },
+  '양산': { lat: 35.342, lon: 129.0336 },
+  ulsan: { lat: 35.5372, lon: 129.3167 },
+  '울산': { lat: 35.5372, lon: 129.3167 },
+  daegu: { lat: 35.8703, lon: 128.5911 },
+  '대구': { lat: 35.8703, lon: 128.5911 },
+  changwon: { lat: 35.228, lon: 128.6811 },
+  '창원': { lat: 35.228, lon: 128.6811 },
+  gimhae: { lat: 35.2285, lon: 128.8894 },
+  '김해': { lat: 35.2285, lon: 128.8894 },
+  gyeongju: { lat: 35.8562, lon: 129.2247 },
+  '경주': { lat: 35.8562, lon: 129.2247 },
+  pohang: { lat: 36.019, lon: 129.3435 },
+  '포항': { lat: 36.019, lon: 129.3435 },
+  seoul: { lat: 37.5665, lon: 126.978 },
+  '서울': { lat: 37.5665, lon: 126.978 },
+  incheon: { lat: 37.4563, lon: 126.7052 },
+  '인천': { lat: 37.4563, lon: 126.7052 },
+  daejeon: { lat: 36.3504, lon: 127.3845 },
+  '대전': { lat: 36.3504, lon: 127.3845 },
+  gwangju: { lat: 35.1595, lon: 126.8526 },
+  '광주': { lat: 35.1595, lon: 126.8526 },
+  jeju: { lat: 33.4996, lon: 126.5312 },
+  '제주': { lat: 33.4996, lon: 126.5312 },
+};
+
+function resolveCityCoords(city: CityConfig): GpsCoords | null {
+  var raw = city as unknown as {
+    lat?: number | string;
+    lon?: number | string;
+    lng?: number | string;
+    latitude?: number | string;
+    longitude?: number | string;
+  };
+  var latVal =
+    raw.lat !== undefined
+      ? Number(raw.lat)
+      : raw.latitude !== undefined
+        ? Number(raw.latitude)
+        : NaN;
+  var lonVal =
+    raw.lon !== undefined
+      ? Number(raw.lon)
+      : raw.lng !== undefined
+        ? Number(raw.lng)
+        : raw.longitude !== undefined
+          ? Number(raw.longitude)
+          : NaN;
+  if (isFinite(latVal) && isFinite(lonVal)) {
+    return { lat: latVal, lon: lonVal };
+  }
+  var idKey = (city.id || '').trim().toLowerCase();
+  if (idKey && FALLBACK_CITY_COORDS[idKey]) {
+    return FALLBACK_CITY_COORDS[idKey];
+  }
+  var nameKey = (city.name || '').trim().toLowerCase();
+  if (nameKey && FALLBACK_CITY_COORDS[nameKey]) {
+    return FALLBACK_CITY_COORDS[nameKey];
+  }
+  return null;
+}
+
 function readCachedGps(): GpsCoords | null {
   var parsed = readStorageJSON<GpsCoords>(GPS_STORAGE_KEY);
   if (
@@ -171,8 +238,6 @@ function resolveRotationSchedule(
     }
   }
 
-  // Skip disabled slides from auto-rotation and collapse adjacent duplicates
-  // created by removing a slide between two identical steps (e.g. photos -> weather(off) -> photos).
   var out: ResolvedRotationStep[] = [];
   for (var j = 0; j < base.length; j++) {
     var s = base[j];
@@ -192,7 +257,7 @@ interface DemoOverride {
   windKmh?: number;
   minutesSinceMidnight?: number;
   disableNightQuiet?: boolean;
-  forceAmbient?: boolean; // ?demo=ambient shows the night ambient screen any time
+  forceAmbient?: boolean;
 }
 
 function getDemoOverride(): DemoOverride | null {
@@ -325,7 +390,6 @@ function writeStoredActiveSlide(slide: number): void {
   writeStorage(ACTIVE_SLIDE_STORAGE_KEY, String(slide));
 }
 
-/** Safari 12-safe ancestor class check so touches inside horizontally scrollable strips don't trigger carousel swipes. */
 function isInsideClass(target: EventTarget | null, className: string): boolean {
   var node = target as HTMLElement | null;
   while (node && node !== document.body) {
@@ -498,6 +562,17 @@ function DashboardShell(props: DashboardShellProps) {
   var gpsCoords = _gpsState[0];
   var setGpsCoords = _gpsState[1];
 
+  var _gpsStatusState = useState<GpsStatus>(function () {
+    return typeof navigator !== 'undefined' && 'geolocation' in navigator
+      ? 'locating'
+      : 'error';
+  });
+  var gpsStatus = _gpsStatusState[0];
+  var setGpsStatus = _gpsStatusState[1];
+  var gpsStatusRef = useRef<GpsStatus>(gpsStatus);
+  gpsStatusRef.current = gpsStatus;
+  var requestGpsRef = useRef<((forceFresh?: boolean) => void) | null>(null);
+
   var _nowState = useState<number>(function () {
     return Date.now();
   });
@@ -525,7 +600,6 @@ function DashboardShell(props: DashboardShellProps) {
   var selectedCityId = _selectedState[0];
   var setSelectedCityId = _selectedState[1];
 
-  // Explicit °F/°C choice saved per device; null follows config.units
   var _unitOverrideState = useState<TempUnit | null>(function () {
     return readStoredUnits();
   });
@@ -587,85 +661,156 @@ function DashboardShell(props: DashboardShellProps) {
     };
   }, []);
 
-  // Detect device GPS / Wi-Fi location to place the nearest configured city first
+  // High-accuracy GPS + continuous watchPosition with automatic indoor fallback
   useEffect(function () {
     if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      setGpsStatus('error');
       return;
     }
     var cancelled = false;
-    var geoTimerId: number | null = null;
-    var lastReqMs = 0;
+    var watchId: number | null = null;
+    var pollId: number | null = null;
+    var inFlight = false;
 
-    function requestLocation() {
-      var now = Date.now();
-      if (now - lastReqMs < 60 * 1000) {
-        return;
+    function applyPosition(pos: { coords?: { latitude: number; longitude: number } }) {
+      if (cancelled || !pos || !pos.coords) return;
+      inFlight = false;
+      var lat = pos.coords.latitude;
+      var lon = pos.coords.longitude;
+      if (!isFinite(lat) || !isFinite(lon)) return;
+      var nextCoords: GpsCoords = { lat: lat, lon: lon };
+      setGpsStatus('ok');
+      setGpsCoords(function (prev) {
+        if (
+          prev &&
+          Math.abs(prev.lat - nextCoords.lat) < 0.0003 &&
+          Math.abs(prev.lon - nextCoords.lon) < 0.0003
+        ) {
+          return prev;
+        }
+        writeCachedGps(nextCoords);
+        return nextCoords;
+      });
+    }
+
+    function requestFix(forceFresh?: boolean) {
+      if (cancelled) return;
+      if (inFlight && !forceFresh) return;
+      inFlight = true;
+      if (gpsStatusRef.current !== 'ok') {
+        setGpsStatus('locating');
       }
-      lastReqMs = now;
       try {
         navigator.geolocation.getCurrentPosition(
-          function (pos) {
-            if (cancelled || !pos || !pos.coords) return;
-            var nextCoords: GpsCoords = {
-              lat: pos.coords.latitude,
-              lon: pos.coords.longitude,
-            };
-            setGpsCoords(function (prev) {
-              if (
-                prev &&
-                Math.abs(prev.lat - nextCoords.lat) < 0.001 &&
-                Math.abs(prev.lon - nextCoords.lon) < 0.001
-              ) {
-                return prev;
-              }
-              writeCachedGps(nextCoords);
-              return nextCoords;
-            });
-          },
-          function () {
-            // Keep default config city order if permission is denied or unavailable
+          applyPosition,
+          function (err: { code?: number }) {
+            if (cancelled) return;
+            if (err && err.code === 1) {
+              inFlight = false;
+              setGpsStatus('denied');
+              return;
+            }
+            // Fallback to Wi-Fi / network location if high-accuracy GPS timed out
+            try {
+              navigator.geolocation.getCurrentPosition(
+                applyPosition,
+                function (err2: { code?: number }) {
+                  if (cancelled) return;
+                  inFlight = false;
+                  setGpsStatus(err2 && err2.code === 1 ? 'denied' : 'error');
+                },
+                {
+                  enableHighAccuracy: false,
+                  maximumAge: forceFresh ? 0 : 60 * 1000,
+                  timeout: 10000,
+                }
+              );
+            } catch (_err2) {
+              inFlight = false;
+              setGpsStatus('error');
+            }
           },
           {
-            enableHighAccuracy: false,
-            maximumAge: 5 * 60 * 1000,
-            timeout: 10000,
+            enableHighAccuracy: true,
+            maximumAge: forceFresh ? 0 : 30 * 1000,
+            timeout: 15000,
           }
         );
       } catch (_err) {
-        // Ignore geolocation errors
+        inFlight = false;
+        setGpsStatus('error');
       }
     }
 
-    function scheduleNextGeo() {
-      if (geoTimerId !== null) {
-        window.clearTimeout(geoTimerId);
+    function startWatch() {
+      if (watchId !== null) {
+        try {
+          navigator.geolocation.clearWatch(watchId);
+        } catch (_e) {}
+        watchId = null;
       }
-      geoTimerId = window.setTimeout(function () {
-        if (!document.hidden) {
-          requestLocation();
-        }
-        scheduleNextGeo();
-      }, 15 * 60 * 1000);
+      try {
+        watchId = navigator.geolocation.watchPosition(
+          applyPosition,
+          function (err: { code?: number }) {
+            if (cancelled) return;
+            if (err && err.code === 1) {
+              setGpsStatus('denied');
+            }
+          },
+          {
+            enableHighAccuracy: true,
+            maximumAge: 30 * 1000,
+            timeout: 25000,
+          }
+        );
+      } catch (_err) {
+        // Ignore watchPosition setup errors
+      }
     }
+
+    requestGpsRef.current = function (forceFresh?: boolean) {
+      requestFix(Boolean(forceFresh));
+      startWatch();
+    };
+
+    requestFix(false);
+    startWatch();
+
+    pollId = window.setInterval(function () {
+      if (!document.hidden) {
+        requestFix(false);
+      }
+    }, 5 * 60 * 1000);
 
     function handleGeoVisibility() {
       if (!document.hidden) {
-        requestLocation();
+        requestFix(false);
       }
     }
-
-    requestLocation();
-    scheduleNextGeo();
     document.addEventListener('visibilitychange', handleGeoVisibility);
 
     return function () {
       cancelled = true;
-      if (geoTimerId !== null) {
-        window.clearTimeout(geoTimerId);
+      requestGpsRef.current = null;
+      if (watchId !== null) {
+        try {
+          navigator.geolocation.clearWatch(watchId);
+        } catch (_e) {}
+      }
+      if (pollId !== null) {
+        window.clearInterval(pollId);
       }
       document.removeEventListener('visibilitychange', handleGeoVisibility);
     };
   }, []);
+
+  function handleManualGpsRefresh() {
+    setSelectedCityId(null);
+    if (requestGpsRef.current) {
+      requestGpsRef.current(true);
+    }
+  }
 
   var _pauseBumpState = useState<number>(0);
   var pauseBump = _pauseBumpState[0];
@@ -691,8 +836,6 @@ function DashboardShell(props: DashboardShellProps) {
   var touchStartRef = useRef<{ x: number; y: number; ignore: boolean } | null>(null);
   var autoRotateRef = useRef<boolean>(true);
   var manualPauseUntilRef = useRef<number>(0);
-  // Night ambient mode: 0 = asleep (ambient screen shows during night hours);
-  // otherwise the time until which the woken dashboards stay up
   var _ambientWakeState = useState<number>(0);
   var ambientWakeUntil = _ambientWakeState[0];
   var setAmbientWakeUntil = _ambientWakeState[1];
@@ -709,7 +852,6 @@ function DashboardShell(props: DashboardShellProps) {
   var lastActivityTickMsRef = useRef<number>(0);
   var scheduleIdxRef = useRef<number>(0);
 
-  // Entrance transition trigger & quiet background preload of inactive slides after boot settles
   useEffect(function () {
     var readyId = window.setTimeout(function () {
       setIsReady(true);
@@ -747,17 +889,11 @@ function DashboardShell(props: DashboardShellProps) {
     }
   }
 
-  // While a finger is down, only refresh the pause/idle refs (which the rotation
-  // timer reads) and defer the state updates until shortly after release: a
-  // dashboard-wide re-render mid-gesture stalls finger-following drags (e.g. the
-  // calendar month strip) on the iPad mini 2.
   function recordUserActivity() {
     var now = Date.now();
-    // Any activity while the dashboards are woken at night keeps them up
     if (ambientWakeUntilRef.current > now) {
       ambientWakeUntilRef.current = now + ambientResumeMsRef.current;
     }
-    // Safety: a gesture whose touchend never arrived stops deferring after 10s
     if (gestureActiveRef.current && now - gestureStartMsRef.current > 10000) {
       gestureActiveRef.current = false;
     }
@@ -782,7 +918,6 @@ function DashboardShell(props: DashboardShellProps) {
     setActiveSlide(nextSlide);
   }
 
-  // Treat any user interaction on any dashboard (tap, click, swipe, scroll, scrub) as activity (pauses auto-rotate & resets idle timers)
   useEffect(function () {
     var rootEl = rootRef.current;
     if (!rootEl) return;
@@ -798,10 +933,17 @@ function DashboardShell(props: DashboardShellProps) {
           gestureFlushTimerRef.current = null;
         }
       }
+      // Retry geolocation on trusted click if iPadOS ignored the initial non-gesture call
+      if (
+        e.type === 'click' &&
+        (gpsStatusRef.current === 'error' || gpsStatusRef.current === 'idle') &&
+        requestGpsRef.current
+      ) {
+        requestGpsRef.current(true);
+      }
       recordUserActivity();
     }
 
-    // Apply the deferred activity once the gesture (and its ~300ms snap) is over
     function handleGestureEnd(e: Event) {
       if (e && e.isTrusted === false) return;
       if (e.type === 'touchend' && (e as TouchEvent).touches && (e as TouchEvent).touches.length > 0) {
@@ -815,12 +957,11 @@ function DashboardShell(props: DashboardShellProps) {
         gestureActiveRef.current = false;
         if (gesturePendingRef.current) {
           gesturePendingRef.current = false;
-          // Re-arm the visible pause state: the ref was already extended mid-gesture
           manualPauseUntilRef.current = 0;
           lastActivityTickMsRef.current = 0;
           recordUserActivity();
         }
-      }, 420); // after the ~380ms month/slide transition
+      }, 420);
     }
 
     var opts: AddEventListenerOptions = { capture: true, passive: true };
@@ -848,7 +989,6 @@ function DashboardShell(props: DashboardShellProps) {
     };
   }, []);
 
-  // Desktop keyboard navigation & interaction (any key pauses auto-rotate)
   useEffect(function () {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.isTrusted === false) return;
@@ -876,7 +1016,6 @@ function DashboardShell(props: DashboardShellProps) {
     };
   }, []);
 
-  // Minute-aligned clock heartbeat (avoids 60x/min full-tree re-renders on iPad mini 2)
   useEffect(function () {
     var timerId: number | null = null;
 
@@ -908,7 +1047,6 @@ function DashboardShell(props: DashboardShellProps) {
     };
   }, []);
 
-  // Poll /api/weather with graceful retry & caching
   useEffect(function () {
     var cancelled = false;
 
@@ -934,7 +1072,6 @@ function DashboardShell(props: DashboardShellProps) {
         .then(function (json: WeatherResponse | null) {
           if (cancelled || !json) return;
 
-          // Zero-touch auto-update in production when a new Vercel deploy lands
           if (import.meta.env.PROD && json.version) {
             if (deployedVersionRef.current === null) {
               deployedVersionRef.current = json.version;
@@ -991,11 +1128,11 @@ function DashboardShell(props: DashboardShellProps) {
       var bestIdx = 0;
       var bestDist = Infinity;
       for (var i = 0; i < rawCities.length; i++) {
-        var c = rawCities[i] as CityConfig & { lat?: number; lon?: number };
-        if (typeof c.lat !== 'number' || typeof c.lon !== 'number') {
+        var coords = resolveCityCoords(rawCities[i]);
+        if (!coords) {
           continue;
         }
-        var dist = haversineKm(gpsCoords.lat, gpsCoords.lon, c.lat, c.lon);
+        var dist = haversineKm(gpsCoords.lat, gpsCoords.lon, coords.lat, coords.lon);
         if (dist < bestDist) {
           bestDist = dist;
           bestIdx = i;
@@ -1082,7 +1219,6 @@ function DashboardShell(props: DashboardShellProps) {
   }
   var enabledSlidesKey = enabledSlideList.join(',');
 
-  // If the current (or restored) activeSlide was disabled in config, snap to the first enabled slide
   useEffect(
     function () {
       if (!enabledSlides[activeSlide] && enabledSlideList.length > 0) {
@@ -1136,9 +1272,6 @@ function DashboardShell(props: DashboardShellProps) {
       isNightQuietHours(homeClock.hour24, nightMode.startHour, nightMode.endHour)
   );
 
-  // Night ambient mode (config "ambient"): during night hours show the calm clock
-  // screen unless the dashboards were woken by a tap within resumeAfterSeconds
-  // (any activity while awake extends that).
   var ambientCfg = data && data.config ? data.config.ambient : undefined;
   var ambientEnabled = !ambientCfg || ambientCfg.enabled !== false;
   ambientResumeMsRef.current =
@@ -1148,7 +1281,6 @@ function DashboardShell(props: DashboardShellProps) {
   );
   ambientVisibleRef.current = ambientVisible;
 
-  // Auto-rotate dashboards along the configured schedule (pauses completely during night ambient mode)
   useEffect(
     function () {
       var schedule = rotationScheduleRef.current;
@@ -1158,7 +1290,6 @@ function DashboardShell(props: DashboardShellProps) {
         return;
       }
 
-      // Keep schedule index aligned with activeSlide (searching forward on manual jumps)
       var curIdx = scheduleIdxRef.current % schedule.length;
       if (curIdx < 0) curIdx = 0;
       var matchedStep = schedule[curIdx].slide === activeSlide;
@@ -1177,7 +1308,6 @@ function DashboardShell(props: DashboardShellProps) {
       var currentStepSeconds = matchedStep
         ? schedule[curIdx].seconds
         : rotateIntervalSec;
-      // If schedule only has 1 slide and we're already on it, no need to rotate to itself
       if (schedule.length === 1 && matchedStep) {
         setIsRotatePaused(false);
         setRotateTargetMs(0);
@@ -1237,24 +1367,20 @@ function DashboardShell(props: DashboardShellProps) {
     timeFormat
   );
 
-  // Switch spotlight automatically whenever GPS moves the nearest Home city
+  // Snap spotlight to the GPS-nearest Home city whenever it changes
   var homeCityId = homeCity ? homeCity.id : null;
-  var prevHomeCityIdRef = useRef<string | null>(homeCityId);
+  var prevHomeCityIdRef = useRef<string | null>(null);
   useEffect(
     function () {
-      if (
-        homeCityId &&
-        prevHomeCityIdRef.current !== null &&
-        prevHomeCityIdRef.current !== homeCityId
-      ) {
+      if (!homeCityId) return;
+      if (prevHomeCityIdRef.current !== homeCityId) {
         setSelectedCityId(null);
+        prevHomeCityIdRef.current = homeCityId;
       }
-      prevHomeCityIdRef.current = homeCityId;
     },
     [homeCityId]
   );
 
-  // Auto-return Weather spotlight to Home city after configured idle period when viewing another city
   useEffect(
     function () {
       if (!selectedCityId || !homeCityId || selectedCityId === homeCityId) {
@@ -1276,7 +1402,6 @@ function DashboardShell(props: DashboardShellProps) {
     setAmbientWakeUntil(until);
   }
 
-  // Return to the ambient screen once the woken dashboards go untouched
   useEffect(
     function () {
       if (ambientWakeUntil === 0) return;
@@ -1298,7 +1423,6 @@ function DashboardShell(props: DashboardShellProps) {
     [ambientWakeUntil]
   );
 
-  // Daily silent reload for long-term 1 GB RAM Safari 12 stability
   useEffect(
     function () {
       if (reloadTriggeredRef.current) return;
@@ -1350,7 +1474,6 @@ function DashboardShell(props: DashboardShellProps) {
   var themeMode = getSkyThemeMode(canvasMinutes, sunriseMin, sunsetMin);
   var moonPhase = getMoonPhase(nowMs);
 
-  // Sync iPadOS/Safari <meta name="theme-color"> to the active slide's top sky color
   var topThemeColor: string;
   if (ambientVisible) {
     topThemeColor = '#020409';
@@ -1521,6 +1644,17 @@ function DashboardShell(props: DashboardShellProps) {
     cityRows.push(cities.slice(cr, cr + 4));
   }
 
+  var gpsBadgeText =
+    rawCities.length <= 1
+      ? '도시 추가 필요'
+      : gpsStatus === 'denied'
+        ? '위치권한 꺼짐'
+        : gpsStatus === 'locating' && !gpsCoords
+          ? '위치 확인중'
+          : gpsStatus === 'error' && !gpsCoords
+            ? '위치 재시도'
+            : 'GPS';
+
   return (
     <div
       ref={rootRef}
@@ -1567,14 +1701,42 @@ function DashboardShell(props: DashboardShellProps) {
                   timeFormat={timeFormat}
                   isStale={isStale}
                   controls={
-                    <TopControls
-                      animEnabled={animEnabled}
-                      units={units}
-                      isRefreshing={isRefreshing}
-                      onToggleAnim={handleToggleAnim}
-                      onToggleUnits={handleToggleUnits}
-                      onRefresh={handleRefresh}
-                    />
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <button
+                        type="button"
+                        onClick={handleManualGpsRefresh}
+                        title="현재 GPS 위치로 가장 가까운 도시 찾기"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          padding: '5px 10px',
+                          borderRadius: '999px',
+                          border:
+                            gpsStatus === 'denied' || rawCities.length <= 1
+                              ? '1px solid rgba(251, 191, 36, 0.55)'
+                              : '1px solid rgba(255, 255, 255, 0.24)',
+                          background: 'rgba(15, 23, 42, 0.36)',
+                          color: '#ffffff',
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                          whiteSpace: 'nowrap',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <span aria-hidden="true">📍</span>
+                        <span>{gpsBadgeText}</span>
+                      </button>
+                      <TopControls
+                        animEnabled={animEnabled}
+                        units={units}
+                        isRefreshing={isRefreshing}
+                        onToggleAnim={handleToggleAnim}
+                        onToggleUnits={handleToggleUnits}
+                        onRefresh={handleRefresh}
+                      />
+                    </div>
                   }
                 />
                 <InsightsBand
@@ -2031,7 +2193,6 @@ function DashboardShell(props: DashboardShellProps) {
         />
       ) : null}
 
-      {/* The ambient screen is already dark, so the dim veil only covers woken dashboards */}
       <div
         class="night-veil"
         style={{ opacity: ambientVisible ? 0 : dimOpacity }}
