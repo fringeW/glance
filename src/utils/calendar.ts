@@ -171,14 +171,14 @@ export function getUSHolidaysForYear(year: number): { [dateKey: string]: USHolid
 }
 
 // ============================================================================
-// 24 Chinese Solar Terms (二十四节气, 1900 - 2100)
+// 24절기 (1900 - 2100)
 // ============================================================================
 
 var SOLAR_TERMS = [
-  '小寒', '大寒', '立春', '雨水', '惊蛰', '春分',
-  '清明', '谷雨', '立夏', '小满', '芒种', '夏至',
-  '小暑', '大暑', '立秋', '处暑', '白露', '秋分',
-  '寒露', '霜降', '立冬', '小雪', '大雪', '冬至',
+  '소한', '대한', '입춘', '우수', '경칩', '춘분',
+  '청명', '곡우', '입하', '소만', '망종', '하지',
+  '소서', '대서', '입추', '처서', '백로', '추분',
+  '한로', '상강', '입동', '소설', '대설', '동지',
 ];
 
 var SOLAR_TERM_INFO = [
@@ -209,7 +209,7 @@ function getSolarTerm(year: number, month: number, day: number): string {
 }
 
 // ============================================================================
-// Exact Chinese Lunar Calendar (1900 - 2100, Safari 12-safe, zero Intl quirks)
+// Exact Lunar Calendar in Korean (1900 - 2100, Safari 12-safe)
 // ============================================================================
 
 var LUNAR_INFO = [
@@ -237,24 +237,24 @@ var LUNAR_INFO = [
 ];
 
 var LUNAR_MONTHS = [
-  '正月',
-  '二月',
-  '三月',
-  '四月',
-  '五月',
-  '六月',
-  '七月',
-  '八月',
-  '九月',
-  '十月',
-  '冬月',
-  '腊月',
+  '1월',
+  '2월',
+  '3월',
+  '4월',
+  '5월',
+  '6월',
+  '7월',
+  '8월',
+  '9월',
+  '10월',
+  '11월',
+  '12월',
 ];
 
 var LUNAR_DAYS = [
-  '初一', '初二', '初三', '初四', '初五', '初六', '初七', '初八', '初九', '初十',
-  '十一', '十二', '十三', '十四', '十五', '十六', '十七', '十八', '十九', '二十',
-  '廿一', '廿二', '廿三', '廿四', '廿五', '廿六', '廿七', '廿八', '廿九', '三十',
+  '1일', '2일', '3일', '4일', '5일', '6일', '7일', '8일', '9일', '10일',
+  '11일', '12일', '13일', '14일', '15일', '16일', '17일', '18일', '19일', '20일',
+  '21일', '22일', '23일', '24일', '25일', '26일', '27일', '28일', '29일', '30일',
 ];
 
 function lunarLeapMonth(y: number): number {
@@ -290,7 +290,7 @@ export interface LunarDateInfo {
   lunarMonth: number; // 1-12
   lunarDay: number; // 1-30
   isLeapMonth: boolean;
-  isLastDayOfYear: boolean; // 除夕 (last day of lunar month 12)
+  isLastDayOfYear: boolean; // 섣달그믐 (last day of lunar month 12)
 }
 
 // Each date is computed once: the 3-month calendar strip asks for 126 dates
@@ -359,27 +359,37 @@ function computeChineseLunarDate(
   }
 
   var lDay = offset + 1;
-  var monthStr = (isLeap ? '闰' : '') + LUNAR_MONTHS[lMonth - 1];
+  var monthStr = (isLeap ? '윤' : '') + LUNAR_MONTHS[lMonth - 1];
   var dayStr = LUNAR_DAYS[lDay - 1] || '';
   var solarTerm = getSolarTerm(year, month, day);
 
-  // Traditional Chinese festivals (农历传统节日 + 清明节)
+  // 한국 기준 주요 음력 명절 및 세시풍속
   var festival = '';
+  var festivalFull = '';
   if (!isLeap) {
-    if (lMonth === 1 && lDay === 1) festival = '春节';
-    else if (lMonth === 1 && lDay === 15) festival = '元宵节';
-    else if (lMonth === 2 && lDay === 2) festival = '龙抬头';
-    else if (lMonth === 5 && lDay === 5) festival = '端午节';
-    else if (lMonth === 7 && lDay === 7) festival = '七夕';
-    else if (lMonth === 7 && lDay === 15) festival = '中元节';
-    else if (lMonth === 8 && lDay === 15) festival = '中秋节';
-    else if (lMonth === 9 && lDay === 9) festival = '重阳节';
-    else if (lMonth === 12 && lDay === 8) festival = '腊八节';
-    else if (lMonth === 12 && lDay === 23) festival = '小年';
-    else if (lMonth === 12 && lDay === lunarMonthDays(lYear, 12)) festival = '除夕';
-  }
-  if (!festival && solarTerm === '清明') {
-    festival = '清明节';
+    if (lMonth === 1 && lDay === 1) {
+      festival = '설날';
+    } else if (lMonth === 1 && lDay === 15) {
+      festival = '대보름';
+      festivalFull = '정월대보름';
+    } else if (lMonth === 3 && lDay === 3) {
+      festival = '삼짇날';
+    } else if (lMonth === 4 && lDay === 8) {
+      festival = '초파일';
+      festivalFull = '부처님오신날';
+    } else if (lMonth === 5 && lDay === 5) {
+      festival = '단오';
+    } else if (lMonth === 7 && lDay === 7) {
+      festival = '칠석';
+    } else if (lMonth === 7 && lDay === 15) {
+      festival = '백중';
+    } else if (lMonth === 8 && lDay === 15) {
+      festival = '추석';
+    } else if (lMonth === 9 && lDay === 9) {
+      festival = '중양절';
+    } else if (lMonth === 12 && lDay === lunarMonthDays(lYear, 12)) {
+      festival = '섣달그믐';
+    }
   }
 
   var label = festival
@@ -387,14 +397,14 @@ function computeChineseLunarDate(
     : solarTerm
       ? solarTerm
       : lDay === 1
-        ? monthStr
+        ? '음 ' + monthStr
         : dayStr;
 
-  var fullParts = ['农历' + monthStr + dayStr];
+  var fullParts = ['음력 ' + monthStr + ' ' + dayStr];
   if (festival) {
-    fullParts.push(festival);
+    fullParts.push(festivalFull || festival);
   }
-  if (solarTerm && solarTerm !== '清明') {
+  if (solarTerm) {
     fullParts.push(solarTerm);
   }
 
@@ -533,4 +543,3 @@ export function formatRelativeDayLabel(selectedKey: string, todayKey: string): s
   if (diffDays < -1 && diffDays >= -30) return String(-diffDays) + 'd ago';
   return '';
 }
-
