@@ -58,6 +58,7 @@ var ANIM_STORAGE_KEY = 'glance:animEnabled:v1';
 var STOCK_METRIC_STORAGE_KEY = 'glance:stockCardMetric:v1';
 var ACTIVE_SLIDE_STORAGE_KEY = 'glance:activeSlide:v2';
 var UNITS_STORAGE_KEY = 'glance:units:v1';
+var PIN_FIRST_STORAGE_KEY = 'glance:pinFirstSlide:v1';
 
 // Slide order (top to bottom): desket(new first screen), weather(original), stocks, calendar, world, news, photos
 var DESKET_SLIDE = 0;
@@ -537,6 +538,14 @@ function writeStoredUnits(unit: TempUnit): void {
   writeStorage(UNITS_STORAGE_KEY, unit);
 }
 
+function readStoredPinFirstSlide(): boolean {
+  return readStorage(PIN_FIRST_STORAGE_KEY) === '1';
+}
+
+function writeStoredPinFirstSlide(pinned: boolean): void {
+  writeStorage(PIN_FIRST_STORAGE_KEY, pinned ? '1' : '0');
+}
+
 function readStoredActiveSlide(): number {
   var saved = readStorage(ACTIVE_SLIDE_STORAGE_KEY);
   if (saved !== null) {
@@ -660,7 +669,11 @@ function DesketWeatherIcon(props: { code: number | undefined; isDay: boolean }) 
         stroke-linejoin="round"
         aria-hidden="true"
       >
-        <path d="M6.5 16.5h11a3.5 3.5 0 0 0 .5-6.96A5 5 0 0 0 8.2 8.5a3.5 3.5 0 0 0-1.7 8z" fill="rgba(148,163,184,0.25)" stroke="#cbd5e1" />
+        <path
+          d="M6.5 16.5h11a3.5 3.5 0 0 0 .5-6.96A5 5 0 0 0 8.2 8.5a3.5 3.5 0 0 0-1.7 8z"
+          fill="rgba(148,163,184,0.25)"
+          stroke="#cbd5e1"
+        />
         <line x1="8.5" y1="19" x2="7.5" y2="21.5" />
         <line x1="12.5" y1="19" x2="11.5" y2="21.5" />
         <line x1="16.5" y1="19" x2="15.5" y2="21.5" />
@@ -680,7 +693,10 @@ function DesketWeatherIcon(props: { code: number | undefined; isDay: boolean }) 
         stroke-linejoin="round"
         aria-hidden="true"
       >
-        <path d="M6.5 16.5h11a3.5 3.5 0 0 0 .5-6.96A5 5 0 0 0 8.2 8.5a3.5 3.5 0 0 0-1.7 8z" fill="rgba(226,232,240,0.2)" />
+        <path
+          d="M6.5 16.5h11a3.5 3.5 0 0 0 .5-6.96A5 5 0 0 0 8.2 8.5a3.5 3.5 0 0 0-1.7 8z"
+          fill="rgba(226,232,240,0.2)"
+        />
         <circle cx="8.5" cy="20" r="1" fill="#e2e8f0" />
         <circle cx="12.5" cy="20.5" r="1" fill="#e2e8f0" />
         <circle cx="16.5" cy="20" r="1" fill="#e2e8f0" />
@@ -902,8 +918,14 @@ function DashboardShell(props: DashboardShellProps) {
   var nowMs = _nowState[0];
   var setNowMs = _nowState[1];
 
+  var _pinFirstState = useState<boolean>(function () {
+    return readStoredPinFirstSlide();
+  });
+  var isFirstSlidePinned = _pinFirstState[0];
+  var setIsFirstSlidePinned = _pinFirstState[1];
+
   var _slideState = useState<number>(function () {
-    return readStoredActiveSlide();
+    return readStoredPinFirstSlide() ? DESKET_SLIDE : readStoredActiveSlide();
   });
   var activeSlide = _slideState[0];
   var setActiveSlide = _slideState[1];
@@ -1258,6 +1280,24 @@ function DashboardShell(props: DashboardShellProps) {
     setActiveSlide(nextSlide);
   }
 
+  function handleTogglePinFirstSlide() {
+    var next = !isFirstSlidePinned;
+    setIsFirstSlidePinned(next);
+    writeStoredPinFirstSlide(next);
+    manualPauseUntilRef.current = 0;
+    gesturePendingRef.current = false;
+    setIsRotatePaused(false);
+    if (next) {
+      setActiveSlide(DESKET_SLIDE);
+      writeStoredActiveSlide(DESKET_SLIDE);
+      setRotateTargetMs(0);
+    } else {
+      setPauseBump(function (n) {
+        return n + 1;
+      });
+    }
+  }
+
   useEffect(function () {
     var rootEl = rootRef.current;
     if (!rootEl) return;
@@ -1560,7 +1600,8 @@ function DashboardShell(props: DashboardShellProps) {
       : 3;
 
   var carouselCfg = data && data.config ? data.config.carousel : null;
-  var autoRotate = carouselCfg ? carouselCfg.autoRotate : true;
+  var configAutoRotate = carouselCfg ? carouselCfg.autoRotate : true;
+  var autoRotate = configAutoRotate && !isFirstSlidePinned;
   autoRotateRef.current = autoRotate;
   var rotateIntervalSec =
     carouselCfg && carouselCfg.intervalSeconds >= 5
@@ -1598,6 +1639,22 @@ function DashboardShell(props: DashboardShellProps) {
       }
     },
     [activeSlide, enabledSlidesKey]
+  );
+
+  // When first screen is pinned, return to Slide 0 after idleResetSec if user browsed another slide
+  useEffect(
+    function () {
+      if (!isFirstSlidePinned || activeSlide === DESKET_SLIDE || !enabledSlides[DESKET_SLIDE]) {
+        return;
+      }
+      var id = window.setTimeout(function () {
+        setActiveSlide(DESKET_SLIDE);
+      }, idleResetSec * 1000);
+      return function () {
+        window.clearTimeout(id);
+      };
+    },
+    [isFirstSlidePinned, activeSlide, idleResetSec, activityTick, enabledSlidesKey]
   );
 
   var rotationSchedule = resolveRotationSchedule(
@@ -2411,7 +2468,7 @@ function DashboardShell(props: DashboardShellProps) {
                         gap: '8px',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: ' flex-start', gap: '2px' }}>
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: '2px' }}>
                         <span
                           style={{
                             fontSize: '42px',
@@ -2600,37 +2657,98 @@ function DashboardShell(props: DashboardShellProps) {
                 cursor: 'pointer',
               }}
             >
-              {/* Month Title & Refresh */}
+              {/* Month Title, Pin First Screen Toggle & Refresh */}
               <div
                 style={{
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  gap: '8px',
                   marginBottom: '12px',
                 }}
               >
-                <div style={{ fontSize: '22px', fontWeight: 700, color: '#f1f5f9' }}>
-                  {MONTHS_LONG[todayParts.month - 1]} {todayParts.year}
-                </div>
-                <button
-                  type="button"
-                  onClick={function (e: MouseEvent) {
-                    e.stopPropagation();
-                    handleRefresh();
-                  }}
-                  title="새로고침"
+                <div
                   style={{
-                    background: 'rgba(255, 255, 255, 0.06)',
-                    border: '1px solid rgba(255, 255, 255, 0.1)',
-                    borderRadius: '999px',
-                    color: 'rgba(255, 255, 255, 0.7)',
-                    fontSize: '12px',
-                    padding: '4px 10px',
-                    cursor: 'pointer',
+                    fontSize: '22px',
+                    fontWeight: 700,
+                    color: '#f1f5f9',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
                   }}
                 >
-                  ↻
-                </button>
+                  {MONTHS_LONG[todayParts.month - 1]} {todayParts.year}
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    aria-pressed={isFirstSlidePinned}
+                    onClick={function (e: MouseEvent) {
+                      e.stopPropagation();
+                      handleTogglePinFirstSlide();
+                    }}
+                    title={
+                      isFirstSlidePinned
+                        ? '첫 화면 고정 해제 (자동 순환 다시 켜기)'
+                        : '첫 화면 고정 (자동 순환 멈추기)'
+                    }
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      background: isFirstSlidePinned
+                        ? 'rgba(249, 115, 22, 0.18)'
+                        : 'rgba(255, 255, 255, 0.06)',
+                      border: isFirstSlidePinned
+                        ? '1px solid rgba(249, 115, 22, 0.65)'
+                        : '1px solid rgba(255, 255, 255, 0.12)',
+                      borderRadius: '999px',
+                      color: isFirstSlidePinned ? '#fb923c' : 'rgba(255, 255, 255, 0.74)',
+                      fontSize: '12px',
+                      fontWeight: 700,
+                      padding: '4px 10px',
+                      cursor: 'pointer',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill={isFirstSlidePinned ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2.1"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <line x1="12" y1="17" x2="12" y2="22" />
+                      <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z" />
+                    </svg>
+                    <span>{isFirstSlidePinned ? '고정됨' : '화면 고정'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={function (e: MouseEvent) {
+                      e.stopPropagation();
+                      handleRefresh();
+                    }}
+                    title="새로고침"
+                    style={{
+                      background: 'rgba(255, 255, 255, 0.06)',
+                      border: '1px solid rgba(255, 255, 255, 0.1)',
+                      borderRadius: '999px',
+                      color: 'rgba(255, 255, 255, 0.7)',
+                      fontSize: '12px',
+                      padding: '4px 10px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    ↻
+                  </button>
+                </div>
               </div>
 
               {/* Weekdays Header (S M T W T F S) */}
@@ -3100,9 +3218,11 @@ function DashboardShell(props: DashboardShellProps) {
             handleManualSlideSelect(DESKET_SLIDE);
           }}
           title={
-            activeSlide === DESKET_SLIDE && isRotatePaused
-              ? 'Desket Clock (auto-rotate paused)'
-              : 'Desket Clock & Calendar'
+            activeSlide === DESKET_SLIDE && isFirstSlidePinned
+              ? 'Desket Clock (pinned)'
+              : activeSlide === DESKET_SLIDE && isRotatePaused
+                ? 'Desket Clock (auto-rotate paused)'
+                : 'Desket Clock & Calendar'
           }
           aria-label="Desket Clock and Calendar"
           aria-current={activeSlide === DESKET_SLIDE ? 'page' : undefined}
