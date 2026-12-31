@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type {
+  CalendarEvent,
+  CalendarResponse,
   CarouselScheduleStep,
   CityConfig,
   CityWeather,
@@ -11,11 +13,22 @@ import type {
   WeatherResponse,
 } from './types';
 import {
+  MONTHS_LONG,
   getCityClock,
   getMoonPhase,
   isNightQuietHours,
+  pad2,
   parseMinutesFromHHMM,
 } from './utils/time';
+import {
+  diffDateKeys,
+  getNextUpcomingHoliday,
+  getTodayParts,
+  getUSHolidaysForYear,
+  parseDateKey,
+  toDateKey,
+} from './utils/calendar';
+import type { USHolidayInfo } from './utils/calendar';
 import {
   readStorage,
   readStorageJSON,
@@ -27,6 +40,9 @@ import { describeWMO } from './utils/weather';
 import { computeTargetSky, getSkyThemeMode } from './canvas/skyPalettes';
 import { AtmosphereCanvas } from './canvas/AtmosphereCanvas';
 import { TopControls } from './components/TopControls';
+import { HeroSpotlight } from './components/HeroSpotlight';
+import { InsightsBand } from './components/InsightsBand';
+import { CityCard } from './components/CityCard';
 import { STOCKS_STORAGE_KEY, StocksDashboard } from './components/StocksDashboard';
 import { CalendarDashboard } from './components/CalendarDashboard';
 import { NEWS_STORAGE_KEY, NewsDashboard } from './components/NewsDashboard';
@@ -40,16 +56,24 @@ var WEATHER_STORAGE_KEY = 'glance:lastDashboard:v1';
 var GPS_STORAGE_KEY = 'glance:lastGps:v1';
 var ANIM_STORAGE_KEY = 'glance:animEnabled:v1';
 var STOCK_METRIC_STORAGE_KEY = 'glance:stockCardMetric:v1';
-var ACTIVE_SLIDE_STORAGE_KEY = 'glance:activeSlide:v1';
+var ACTIVE_SLIDE_STORAGE_KEY = 'glance:activeSlide:v2';
 var UNITS_STORAGE_KEY = 'glance:units:v1';
-// Slide order (top to bottom): weather, stocks, calendar, world, news, photos
-var NEWS_SLIDE = 4;
-var PHOTOS_SLIDE = 5;
-var TOTAL_SLIDES = 6;
 
-// Desket-style Slide 0 D-Day config (change to your target date)
-var DDAY_TARGET_KEY = '2027-01-01';
-var DDAY_TITLE = 'D-Day';
+// Slide order (top to bottom): desket(new first screen), weather(original), stocks, calendar, world, news, photos
+var DESKET_SLIDE = 0;
+var WEATHER_SLIDE = 1;
+var STOCKS_SLIDE = 2;
+var CALENDAR_SLIDE = 3;
+var WORLD_SLIDE = 4;
+var NEWS_SLIDE = 5;
+var PHOTOS_SLIDE = 6;
+var TOTAL_SLIDES = 7;
+
+// 고정 D-Day를 쓰려면 예: '2027-06-01' 입력 (비워두면 다가오는 일정 또는 한국 공휴일 자동 표시)
+var CUSTOM_DDAY_DATE = '';
+var CUSTOM_DDAY_TITLE = 'D-Day';
+
+var DESKET_WEEKDAYS_SUN = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
 interface GpsCoords {
   lat: number;
@@ -57,6 +81,11 @@ interface GpsCoords {
 }
 
 type GpsStatus = 'idle' | 'locating' | 'ok' | 'denied' | 'error';
+
+interface AirQualityData {
+  pm10: number | null;
+  pm25: number | null;
+}
 
 var FALLBACK_CITY_COORDS: { [key: string]: GpsCoords } = {
   busan: { lat: 35.1796, lon: 129.0756 },
@@ -154,95 +183,129 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
   return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-function calcDdayLabel(targetKey: string, nowMs: number): string {
-  var parts = targetKey.split('-');
-  var ty = parseInt(parts[0], 10);
-  var tm = (parseInt(parts[1], 10) || 1) - 1;
-  var td = parseInt(parts[2], 10) || 1;
-  var today = new Date(nowMs);
-  var utcToday = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
-  var utcTarget = Date.UTC(ty, tm, td);
-  var diffDays = Math.round((utcTarget - utcToday) / 86400000);
-  if (diffDays === 0) return 'D-Day';
-  if (diffDays > 0) return 'D-' + String(diffDays);
-  return 'D+' + String(Math.abs(diffDays));
-}
-
-function extractFlipParts(clock: unknown): { period: string; hour: string; minute: string } {
-  var c = (clock || {}) as {
-    period?: string;
-    ampm?: string;
-    hour?: string | number;
-    hour12?: string | number;
-    hour24?: string | number;
-    minute?: string | number;
-    formatted?: string;
-  };
-  var period = c.period || c.ampm || '';
-  var hourStr =
-    c.hour12 !== undefined
-      ? String(c.hour12)
-      : c.hour !== undefined
-        ? String(c.hour)
-        : c.hour24 !== undefined
-          ? String(c.hour24)
-          : '';
-  var minStr = c.minute !== undefined ? String(c.minute) : '';
-  if ((!hourStr || !minStr) && c.formatted) {
-    var m = c.formatted.match(/(\d{1,2}):(\d{2})/);
-    if (m) {
-      hourStr = m[1];
-      minStr = m[2];
-    }
-  }
-  if (hourStr.length === 1) hourStr = '0' + hourStr;
-  if (minStr.length === 1) minStr = '0' + minStr;
-  return {
-    period: period,
-    hour: hourStr || '--',
-    minute: minStr || '--',
-  };
-}
-
-function extractWeatherMetrics(weather: CityWeather | undefined): {
-  temp: number | null;
-  humidity: number | null;
+function extractDeskWeather(
+  weather: CityWeather | undefined,
+  units: TempUnit
+): {
+  tempDisplay: string;
+  humidityDisplay: string;
   pm10: number | null;
   pm25: number | null;
 } {
-  if (!weather) return { temp: null, humidity: null, pm10: null, pm25: null };
-  var w = weather as unknown as {
-    temp?: number;
-    temperature?: number;
-    tempC?: number;
-    humidity?: number;
-    relativeHumidity?: number;
-    pm10?: number;
-    pm2_5?: number;
-    pm25?: number;
-  };
-  var temp =
-    typeof w.temp === 'number'
-      ? w.temp
-      : typeof w.temperature === 'number'
-        ? w.temperature
-        : typeof w.tempC === 'number'
-          ? w.tempC
-          : null;
-  var humidity =
-    typeof w.humidity === 'number'
-      ? w.humidity
-      : typeof w.relativeHumidity === 'number'
-        ? w.relativeHumidity
-        : null;
-  var pm10 = typeof w.pm10 === 'number' ? w.pm10 : null;
+  if (!weather) {
+    return { tempDisplay: '--', humidityDisplay: '--', pm10: null, pm25: null };
+  }
+  var w = weather as unknown as { [key: string]: unknown };
+  var tempVal: number | null = null;
+
+  if (units === 'F' && typeof w.tempF === 'number' && isFinite(w.tempF)) {
+    tempVal = w.tempF;
+  } else if (units === 'F' && typeof w.temperatureF === 'number' && isFinite(w.temperatureF)) {
+    tempVal = w.temperatureF;
+  } else if (typeof w.tempC === 'number' && isFinite(w.tempC)) {
+    tempVal = units === 'F' ? (w.tempC * 9) / 5 + 32 : w.tempC;
+  } else if (typeof w.temperatureC === 'number' && isFinite(w.temperatureC)) {
+    tempVal = units === 'F' ? (w.temperatureC * 9) / 5 + 32 : w.temperatureC;
+  } else if (units === 'C' && typeof w.tempF === 'number' && isFinite(w.tempF)) {
+    tempVal = ((w.tempF - 32) * 5) / 9;
+  } else if (units === 'C' && typeof w.temperatureF === 'number' && isFinite(w.temperatureF)) {
+    tempVal = ((w.temperatureF - 32) * 5) / 9;
+  } else if (typeof w.temp === 'number' && isFinite(w.temp)) {
+    tempVal = units === 'F' ? (w.temp * 9) / 5 + 32 : w.temp;
+  } else if (typeof w.temperature === 'number' && isFinite(w.temperature)) {
+    tempVal = units === 'F' ? (w.temperature * 9) / 5 + 32 : w.temperature;
+  } else if (typeof w.currentTemp === 'number' && isFinite(w.currentTemp)) {
+    tempVal = units === 'F' ? (w.currentTemp * 9) / 5 + 32 : w.currentTemp;
+  }
+
+  var humVal: number | null = null;
+  if (typeof w.humidity === 'number' && isFinite(w.humidity)) {
+    humVal = w.humidity;
+  } else if (typeof w.humidityPct === 'number' && isFinite(w.humidityPct)) {
+    humVal = w.humidityPct;
+  } else if (typeof w.relativeHumidity === 'number' && isFinite(w.relativeHumidity)) {
+    humVal = w.relativeHumidity;
+  }
+
+  var pm10 = typeof w.pm10 === 'number' && isFinite(w.pm10) ? w.pm10 : null;
   var pm25 =
-    typeof w.pm2_5 === 'number'
+    typeof w.pm2_5 === 'number' && isFinite(w.pm2_5)
       ? w.pm2_5
-      : typeof w.pm25 === 'number'
+      : typeof w.pm25 === 'number' && isFinite(w.pm25)
         ? w.pm25
         : null;
-  return { temp: temp, humidity: humidity, pm10: pm10, pm25: pm25 };
+
+  return {
+    tempDisplay: tempVal !== null ? String(Math.round(tempVal)) : '--',
+    humidityDisplay: humVal !== null ? String(Math.round(humVal)) : '--',
+    pm10: pm10,
+    pm25: pm25,
+  };
+}
+
+function getKoreanWeatherLabel(code: number | undefined): string {
+  if (typeof code !== 'number') return '맑음';
+  if (code === 0) return '맑음';
+  if (code === 1) return '대체로 맑음';
+  if (code === 2) return '구름 조금';
+  if (code === 3) return '흐림';
+  if (code === 45 || code === 48) return '안개';
+  if (code >= 51 && code <= 57) return '이슬비';
+  if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return '비';
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) return '눈';
+  if (code >= 95) return '뇌우';
+  return '흐림';
+}
+
+interface DeskCalendarCell {
+  year: number;
+  month: number;
+  day: number;
+  dateKey: string;
+  inCurrentMonth: boolean;
+  weekday: number; // 0=Sun..6=Sat
+  isToday: boolean;
+}
+
+function buildMonthGridSunday(year: number, month: number, todayKey: string): DeskCalendarCell[] {
+  var first = new Date(year, month - 1, 1);
+  var offset = first.getDay(); // 0=Sun..6=Sat
+  var cells: DeskCalendarCell[] = [];
+  for (var i = 0; i < 42; i++) {
+    var d = new Date(year, month - 1, 1 - offset + i);
+    var cy = d.getFullYear();
+    var cm = d.getMonth() + 1;
+    var cd = d.getDate();
+    var dk = toDateKey(cy, cm, cd);
+    cells.push({
+      year: cy,
+      month: cm,
+      day: cd,
+      dateKey: dk,
+      inCurrentMonth: cy === year && cm === month,
+      weekday: i % 7,
+      isToday: dk === todayKey,
+    });
+  }
+  return cells;
+}
+
+function getPmGaugeStyle(val: number | null, isPm25: boolean): { color: string; ratio: number } {
+  if (val === null || !isFinite(val)) {
+    return { color: 'rgba(255, 255, 255, 0.18)', ratio: 0 };
+  }
+  var maxScale = isPm25 ? 100 : 180;
+  var ratio = Math.max(0.08, Math.min(1, val / maxScale));
+  if (isPm25) {
+    if (val <= 15) return { color: '#38bdf8', ratio: ratio };
+    if (val <= 35) return { color: '#22c55e', ratio: ratio };
+    if (val <= 75) return { color: '#eab308', ratio: ratio };
+    return { color: '#ef4444', ratio: ratio };
+  }
+  if (val <= 30) return { color: '#38bdf8', ratio: ratio };
+  if (val <= 80) return { color: '#22c55e', ratio: ratio };
+  if (val <= 150) return { color: '#eab308', ratio: ratio };
+  return { color: '#ef4444', ratio: ratio };
 }
 
 interface ResolvedRotationStep {
@@ -251,24 +314,25 @@ interface ResolvedRotationStep {
 }
 
 var DEFAULT_ROTATION_SCHEDULE: ResolvedRotationStep[] = [
+  { slide: DESKET_SLIDE, seconds: 30 }, // desket first screen
+  { slide: WEATHER_SLIDE, seconds: 15 }, // original weather
   { slide: PHOTOS_SLIDE, seconds: 60 }, // photos
-  { slide: 0, seconds: 15 }, // weather / desket home
+  { slide: STOCKS_SLIDE, seconds: 15 }, // stocks
   { slide: PHOTOS_SLIDE, seconds: 60 }, // photos
-  { slide: 1, seconds: 15 }, // stocks
+  { slide: CALENDAR_SLIDE, seconds: 15 }, // calendar
   { slide: PHOTOS_SLIDE, seconds: 60 }, // photos
-  { slide: 2, seconds: 15 }, // calendar
-  { slide: PHOTOS_SLIDE, seconds: 60 }, // photos
-  { slide: 3, seconds: 15 }, // world
+  { slide: WORLD_SLIDE, seconds: 15 }, // world
   { slide: PHOTOS_SLIDE, seconds: 60 }, // photos
   { slide: NEWS_SLIDE, seconds: 30 }, // news
 ];
 
 function slideNameToIndex(name: string): number {
   var lower = (name || '').toLowerCase();
-  if (lower === 'weather') return 0;
-  if (lower === 'stocks' || lower === 'stock') return 1;
-  if (lower === 'calendar') return 2;
-  if (lower === 'world' || lower === 'map') return 3;
+  if (lower === 'desket' || lower === 'clock' || lower === 'home') return DESKET_SLIDE;
+  if (lower === 'weather') return WEATHER_SLIDE;
+  if (lower === 'stocks' || lower === 'stock') return STOCKS_SLIDE;
+  if (lower === 'calendar') return CALENDAR_SLIDE;
+  if (lower === 'world' || lower === 'map') return WORLD_SLIDE;
   if (lower === 'news' || lower === 'headlines') return NEWS_SLIDE;
   if (lower === 'photos' || lower === 'photo') return PHOTOS_SLIDE;
   return -1;
@@ -276,6 +340,7 @@ function slideNameToIndex(name: string): number {
 
 function resolveEnabledSlides(
   raw: {
+    desket?: boolean;
     weather?: boolean;
     stocks?: boolean;
     calendar?: boolean;
@@ -285,12 +350,13 @@ function resolveEnabledSlides(
   } | undefined
 ): { [idx: number]: boolean } {
   var map: { [idx: number]: boolean } = {
-    0: !raw || raw.weather !== false,
-    1: !raw || raw.stocks !== false,
-    2: !raw || raw.calendar !== false,
-    3: !raw || raw.world !== false,
-    4: !raw || raw.news !== false,
-    5: !raw || raw.photos !== false,
+    0: !raw || raw.desket !== false,
+    1: !raw || raw.weather !== false,
+    2: !raw || raw.stocks !== false,
+    3: !raw || raw.calendar !== false,
+    4: !raw || raw.world !== false,
+    5: !raw || raw.news !== false,
+    6: !raw || raw.photos !== false,
   };
   var anyOn = false;
   for (var i = 0; i < TOTAL_SLIDES; i++) {
@@ -314,11 +380,13 @@ function resolveRotationSchedule(
   if (!rawSchedule || rawSchedule.length === 0) {
     base = DEFAULT_ROTATION_SCHEDULE;
   } else {
+    var hasDesket = false;
     for (var i = 0; i < rawSchedule.length; i++) {
       var step = rawSchedule[i];
       if (!step) continue;
       var slideIdx = slideNameToIndex(step.slide);
       if (slideIdx < 0) continue;
+      if (slideIdx === DESKET_SLIDE) hasDesket = true;
       var sec =
         typeof step.seconds === 'number' && step.seconds >= 5
           ? step.seconds
@@ -327,6 +395,8 @@ function resolveRotationSchedule(
     }
     if (base.length === 0) {
       base = DEFAULT_ROTATION_SCHEDULE;
+    } else if (!hasDesket && enabledSlides[DESKET_SLIDE]) {
+      base = [{ slide: DESKET_SLIDE, seconds: 30 }].concat(base);
     }
   }
 
@@ -475,7 +545,7 @@ function readStoredActiveSlide(): number {
       return parsed;
     }
   }
-  return 0;
+  return DESKET_SLIDE;
 }
 
 function writeStoredActiveSlide(slide: number): void {
@@ -542,6 +612,167 @@ function clearCachedDashboardData(): void {
       // Ignore Cache Storage errors
     }
   }
+}
+
+function DesketWeatherIcon(props: { code: number | undefined; isDay: boolean }) {
+  var code = typeof props.code === 'number' ? props.code : 0;
+  if (code <= 1) {
+    if (!props.isDay) {
+      return (
+        <svg width="46" height="46" viewBox="0 0 24 24" fill="#f8fafc" aria-hidden="true">
+          <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a.6.6 0 0 0-.75-.73A9.5 9.5 0 1 0 21.23 15.25a.6.6 0 0 0-.73-.75z" />
+        </svg>
+      );
+    }
+    return (
+      <svg
+        width="46"
+        height="46"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="#fbbf24"
+        stroke-width="2"
+        stroke-linecap="round"
+        aria-hidden="true"
+      >
+        <circle cx="12" cy="12" r="4.5" fill="#fbbf24" />
+        <line x1="12" y1="2" x2="12" y2="4.5" />
+        <line x1="12" y1="19.5" x2="12" y2="22" />
+        <line x1="2" y1="12" x2="4.5" y2="12" />
+        <line x1="19.5" y1="12" x2="22" y2="12" />
+        <line x1="4.9" y1="4.9" x2="6.7" y2="6.7" />
+        <line x1="17.3" y1="17.3" x2="19.1" y2="19.1" />
+        <line x1="19.1" y1="4.9" x2="17.3" y2="6.7" />
+        <line x1="6.7" y1="17.3" x2="4.9" y2="19.1" />
+      </svg>
+    );
+  }
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
+    return (
+      <svg
+        width="46"
+        height="46"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="#60a5fa"
+        stroke-width="1.9"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M6.5 16.5h11a3.5 3.5 0 0 0 .5-6.96A5 5 0 0 0 8.2 8.5a3.5 3.5 0 0 0-1.7 8z" fill="rgba(148,163,184,0.25)" stroke="#cbd5e1" />
+        <line x1="8.5" y1="19" x2="7.5" y2="21.5" />
+        <line x1="12.5" y1="19" x2="11.5" y2="21.5" />
+        <line x1="16.5" y1="19" x2="15.5" y2="21.5" />
+      </svg>
+    );
+  }
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) {
+    return (
+      <svg
+        width="46"
+        height="46"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="#e2e8f0"
+        stroke-width="1.9"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M6.5 16.5h11a3.5 3.5 0 0 0 .5-6.96A5 5 0 0 0 8.2 8.5a3.5 3.5 0 0 0-1.7 8z" fill="rgba(226,232,240,0.2)" />
+        <circle cx="8.5" cy="20" r="1" fill="#e2e8f0" />
+        <circle cx="12.5" cy="20.5" r="1" fill="#e2e8f0" />
+        <circle cx="16.5" cy="20" r="1" fill="#e2e8f0" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      width="46"
+      height="46"
+      viewBox="0 0 24 24"
+      fill="rgba(226,232,240,0.22)"
+      stroke="#e2e8f0"
+      stroke-width="1.9"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M6.5 18h11a3.5 3.5 0 0 0 .5-6.96A5 5 0 0 0 8.2 10a3.5 3.5 0 0 0-1.7 8z" />
+    </svg>
+  );
+}
+
+function PmArcGauge(props: { label: string; value: number | null; isPm25: boolean }) {
+  var st = getPmGaugeStyle(props.value, props.isPm25);
+  var r = 21;
+  var circ = 2 * Math.PI * r;
+  var arcLen = circ * 0.72;
+  var filledLen = arcLen * st.ratio;
+
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+      <span
+        style={{
+          fontSize: '11px',
+          fontWeight: 600,
+          color: 'rgba(255, 255, 255, 0.42)',
+          letterSpacing: '0.04em',
+          writingMode: 'vertical-rl',
+          transform: 'rotate(180deg)',
+        }}
+      >
+        {props.label}
+      </span>
+      <div style={{ position: 'relative', width: '54px', height: '54px' }}>
+        <svg width="54" height="54" viewBox="0 0 54 54" aria-hidden="true">
+          <circle
+            cx="27"
+            cy="27"
+            r={r}
+            fill="none"
+            stroke="rgba(255, 255, 255, 0.1)"
+            stroke-width="4.2"
+            stroke-dasharray={String(arcLen) + ' ' + String(circ)}
+            stroke-linecap="round"
+            transform="rotate(140 27 27)"
+          />
+          {props.value !== null ? (
+            <circle
+              cx="27"
+              cy="27"
+              r={r}
+              fill="none"
+              stroke={st.color}
+              stroke-width="4.2"
+              stroke-dasharray={String(filledLen) + ' ' + String(circ)}
+              stroke-linecap="round"
+              transform="rotate(140 27 27)"
+            />
+          ) : null}
+        </svg>
+        <span
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontSize: '15px',
+            fontWeight: 700,
+            color: '#f8fafc',
+            fontVariantNumeric: 'tabular-nums',
+          }}
+        >
+          {props.value !== null ? Math.round(props.value) : '--'}
+        </span>
+      </div>
+    </div>
+  );
 }
 
 export function App() {
@@ -730,6 +961,14 @@ function DashboardShell(props: DashboardShellProps) {
   var preloadReady = _preloadState[0];
   var setPreloadReady = _preloadState[1];
 
+  var _deskCalState = useState<CalendarResponse | null>(null);
+  var deskCalData = _deskCalState[0];
+  var setDeskCalData = _deskCalState[1];
+
+  var _aqiMapState = useState<{ [cityId: string]: AirQualityData }>({});
+  var aqiByCity = _aqiMapState[0];
+  var setAqiByCity = _aqiMapState[1];
+
   var _vpHeightState = useState<number>(function () {
     return typeof window !== 'undefined' ? Math.round(window.innerHeight) : 768;
   });
@@ -753,7 +992,7 @@ function DashboardShell(props: DashboardShellProps) {
     };
   }, []);
 
-  // High-accuracy GPS + continuous watchPosition with automatic indoor fallback
+  // Fast Wi-Fi / GPS location with 6s watchdog fallback
   useEffect(function () {
     if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
       setGpsStatus('error');
@@ -762,10 +1001,19 @@ function DashboardShell(props: DashboardShellProps) {
     var cancelled = false;
     var watchId: number | null = null;
     var pollId: number | null = null;
+    var watchdogId: number | null = null;
     var inFlight = false;
+
+    function clearWatchdog() {
+      if (watchdogId !== null) {
+        window.clearTimeout(watchdogId);
+        watchdogId = null;
+      }
+    }
 
     function applyPosition(pos: { coords?: { latitude: number; longitude: number } }) {
       if (cancelled || !pos || !pos.coords) return;
+      clearWatchdog();
       inFlight = false;
       var lat = pos.coords.latitude;
       var lon = pos.coords.longitude;
@@ -789,45 +1037,45 @@ function DashboardShell(props: DashboardShellProps) {
       if (cancelled) return;
       if (inFlight && !forceFresh) return;
       inFlight = true;
+      clearWatchdog();
       if (gpsStatusRef.current !== 'ok') {
         setGpsStatus('locating');
       }
+
+      watchdogId = window.setTimeout(function () {
+        if (cancelled || !inFlight) return;
+        inFlight = false;
+        if (gpsStatusRef.current === 'locating') {
+          setGpsStatus('error');
+        }
+      }, 6000);
+
       try {
         navigator.geolocation.getCurrentPosition(
-          applyPosition,
-          function (err: { code?: number }) {
-            if (cancelled) return;
-            if (err && err.code === 1) {
-              inFlight = false;
-              setGpsStatus('denied');
-              return;
-            }
+          function (pos) {
+            applyPosition(pos);
             try {
               navigator.geolocation.getCurrentPosition(
                 applyPosition,
-                function (err2: { code?: number }) {
-                  if (cancelled) return;
-                  inFlight = false;
-                  setGpsStatus(err2 && err2.code === 1 ? 'denied' : 'error');
-                },
-                {
-                  enableHighAccuracy: false,
-                  maximumAge: forceFresh ? 0 : 60 * 1000,
-                  timeout: 10000,
-                }
+                function () {},
+                { enableHighAccuracy: true, maximumAge: 0, timeout: 8000 }
               );
-            } catch (_err2) {
-              inFlight = false;
-              setGpsStatus('error');
-            }
+            } catch (_e) {}
+          },
+          function (err: { code?: number }) {
+            if (cancelled) return;
+            clearWatchdog();
+            inFlight = false;
+            setGpsStatus(err && err.code === 1 ? 'denied' : 'error');
           },
           {
-            enableHighAccuracy: true,
-            maximumAge: forceFresh ? 0 : 30 * 1000,
-            timeout: 15000,
+            enableHighAccuracy: false,
+            maximumAge: forceFresh ? 0 : 5 * 60 * 1000,
+            timeout: 5500,
           }
         );
       } catch (_err) {
+        clearWatchdog();
         inFlight = false;
         setGpsStatus('error');
       }
@@ -883,6 +1131,7 @@ function DashboardShell(props: DashboardShellProps) {
 
     return function () {
       cancelled = true;
+      clearWatchdog();
       requestGpsRef.current = null;
       if (watchId !== null) {
         try {
@@ -1209,6 +1458,39 @@ function DashboardShell(props: DashboardShellProps) {
     };
   }, []);
 
+  // Sync current month's Google Calendar (.ics) events for Slide 0 Desket right-side calendar
+  var todayParts = getTodayParts(nowMs);
+  useEffect(
+    function () {
+      if (activeSlide !== DESKET_SLIDE && !preloadReady) {
+        return;
+      }
+      var cancelled = false;
+
+      function loadDeskCalendar() {
+        var qs = '?year=' + String(todayParts.year) + '&month=' + String(todayParts.month);
+        fetch('/api/calendar' + qs, { cache: 'no-cache', credentials: 'same-origin' })
+          .then(function (resp) {
+            return resp.ok ? resp.json() : null;
+          })
+          .then(function (json: CalendarResponse | null) {
+            if (!cancelled && json) {
+              setDeskCalData(json);
+            }
+          })
+          .catch(function () {});
+      }
+
+      loadDeskCalendar();
+      var id = window.setInterval(loadDeskCalendar, 5 * 60 * 1000);
+      return function () {
+        cancelled = true;
+        window.clearInterval(id);
+      };
+    },
+    [activeSlide === DESKET_SLIDE, preloadReady, todayParts.year, todayParts.month]
+  );
+
   var rawCities = data && data.config ? data.config.cities : EMPTY_CITIES;
   var cities = useMemo(
     function () {
@@ -1352,6 +1634,53 @@ function DashboardShell(props: DashboardShellProps) {
     nowMs,
     homeWeather ? homeWeather.utcOffsetSeconds : undefined,
     timeFormat
+  );
+
+  // Best-effort PM10 / PM2.5 fetch for the GPS Home city via Open-Meteo Air Quality
+  useEffect(
+    function () {
+      if (!homeCity) return;
+      var coords = resolveCityCoords(homeCity);
+      if (!coords) return;
+      var cityKey = homeCity.id;
+      var cancelled = false;
+
+      function loadAqi() {
+        var url =
+          'https://air-quality-api.open-meteo.com/v1/air-quality?latitude=' +
+          String(coords ? coords.lat : 0) +
+          '&longitude=' +
+          String(coords ? coords.lon : 0) +
+          '&current=pm10,pm2_5';
+        fetch(url)
+          .then(function (resp) {
+            return resp.ok ? resp.json() : null;
+          })
+          .then(function (json: { current?: { pm10?: number; pm2_5?: number } } | null) {
+            if (cancelled || !json || !json.current) return;
+            var p10 = typeof json.current.pm10 === 'number' ? json.current.pm10 : null;
+            var p25 = typeof json.current.pm2_5 === 'number' ? json.current.pm2_5 : null;
+            setAqiByCity(function (prev) {
+              var next: { [id: string]: AirQualityData } = {};
+              var keys = Object.keys(prev);
+              for (var k = 0; k < keys.length; k++) {
+                next[keys[k]] = prev[keys[k]];
+              }
+              next[cityKey] = { pm10: p10, pm25: p25 };
+              return next;
+            });
+          })
+          .catch(function () {});
+      }
+
+      loadAqi();
+      var id = window.setInterval(loadAqi, 30 * 60 * 1000);
+      return function () {
+        cancelled = true;
+        window.clearInterval(id);
+      };
+    },
+    [homeCity ? homeCity.id : '']
   );
 
   var demo = DEMO_OVERRIDE;
@@ -1566,7 +1895,9 @@ function DashboardShell(props: DashboardShellProps) {
   var topThemeColor: string;
   if (ambientVisible) {
     topThemeColor = '#020409';
-  } else if (activeSlide === 0) {
+  } else if (activeSlide === DESKET_SLIDE) {
+    topThemeColor = '#08090c';
+  } else if (activeSlide === WEATHER_SLIDE) {
     var currentSky = computeTargetSky(
       canvasMinutes,
       sunriseMin,
@@ -1581,7 +1912,7 @@ function DashboardShell(props: DashboardShellProps) {
       toHex2(currentSky.top[2]);
   } else if (activeSlide === PHOTOS_SLIDE) {
     topThemeColor = '#060911';
-  } else if (activeSlide === 3) {
+  } else if (activeSlide === WORLD_SLIDE) {
     topThemeColor = '#091120';
   } else {
     topThemeColor = '#0b1322';
@@ -1592,6 +1923,10 @@ function DashboardShell(props: DashboardShellProps) {
     },
     [topThemeColor]
   );
+
+  function handleSelectCity(cityId: string) {
+    setSelectedCityId(cityId);
+  }
 
   function handleToggleAnim() {
     var next = !animEnabled;
@@ -1722,7 +2057,12 @@ function DashboardShell(props: DashboardShellProps) {
   var activePos = enabledSlideList.indexOf(activeSlide);
   if (activePos < 0) activePos = 0;
   var trackOffsetPx = -(activePos * viewportHeight);
-  var isLightRail = activeSlide === 0 && themeMode === 'day';
+  var isLightRail = activeSlide === WEATHER_SLIDE && themeMode === 'day';
+  var isMultiCityGrid = cities.length > 4;
+  var cityRows: CityConfig[][] = [];
+  for (var cr = 0; cr < cities.length; cr += 4) {
+    cityRows.push(cities.slice(cr, cr + 4));
+  }
 
   var gpsBadgeText =
     rawCities.length <= 1
@@ -1735,9 +2075,124 @@ function DashboardShell(props: DashboardShellProps) {
             ? '위치 재시도'
             : 'GPS';
 
-  var flipClock = extractFlipParts(activeClock);
-  var metrics = extractWeatherMetrics(activeWeather);
-  var ddayLabel = calcDdayLabel(DDAY_TARGET_KEY, nowMs);
+  // --- Slide 0 (Desket First Screen) computed values ---
+  var homeSunriseMin = homeWeather ? parseMinutesFromHHMM(homeWeather.sunrise, 390) : 390;
+  var homeSunsetMin = homeWeather ? parseMinutesFromHHMM(homeWeather.sunset, 1110) : 1110;
+  var isHomeDaytime =
+    homeClock.minutesSinceMidnight >= homeSunriseMin &&
+    homeClock.minutesSinceMidnight < homeSunsetMin;
+
+  var flipPeriod = timeFormat === '24h' ? '' : homeClock.hour24 >= 12 ? 'PM' : 'AM';
+  var flipHourNum =
+    timeFormat === '24h'
+      ? homeClock.hour24
+      : homeClock.hour24 % 12 === 0
+        ? 12
+        : homeClock.hour24 % 12;
+  var flipHourStr = pad2(flipHourNum);
+  var flipMinStr = pad2(homeClock.minute);
+
+  var deskWeatherInfo = extractDeskWeather(homeWeather, units);
+  var cityAqi = homeCity ? aqiByCity[homeCity.id] : undefined;
+  var pm10Val =
+    deskWeatherInfo.pm10 !== null
+      ? deskWeatherInfo.pm10
+      : cityAqi
+        ? cityAqi.pm10
+        : null;
+  var pm25Val =
+    deskWeatherInfo.pm25 !== null
+      ? deskWeatherInfo.pm25
+      : cityAqi
+        ? cityAqi.pm25
+        : null;
+
+  var deskCalendarCells = useMemo(
+    function () {
+      return buildMonthGridSunday(todayParts.year, todayParts.month, todayParts.dateKey);
+    },
+    [todayParts.year, todayParts.month, todayParts.dateKey]
+  );
+
+  var deskHolidaysByDate = useMemo(
+    function () {
+      var hMap: { [dk: string]: USHolidayInfo } = {};
+      var years = [todayParts.year - 1, todayParts.year, todayParts.year + 1];
+      for (var y = 0; y < years.length; y++) {
+        var ym = getUSHolidaysForYear(years[y]);
+        var ks = Object.keys(ym);
+        for (var k = 0; k < ks.length; k++) {
+          hMap[ks[k]] = ym[ks[k]];
+        }
+      }
+      return hMap;
+    },
+    [todayParts.year]
+  );
+
+  var deskEventsByDate = useMemo(
+    function () {
+      var map: { [dk: string]: CalendarEvent[] } = {};
+      var evs = deskCalData && deskCalData.events ? deskCalData.events : [];
+      for (var i = 0; i < evs.length; i++) {
+        var ev = evs[i];
+        if (!map[ev.date]) {
+          map[ev.date] = [];
+        }
+        map[ev.date].push(ev);
+      }
+      return map;
+    },
+    [deskCalData]
+  );
+
+  var todayHoliday = deskHolidaysByDate[todayParts.dateKey];
+  var todaySyncedEvents = deskEventsByDate[todayParts.dateKey] || [];
+
+  // Smart D-Day: custom date > upcoming synced trip > upcoming Korean holiday
+  var ddayInfo = useMemo(
+    function () {
+      var targetKey = CUSTOM_DDAY_DATE.trim();
+      var title = CUSTOM_DDAY_TITLE;
+
+      if (!targetKey) {
+        var trips = deskCalData && deskCalData.upcomingTrips ? deskCalData.upcomingTrips : [];
+        for (var t = 0; t < trips.length; t++) {
+          if (trips[t].startDate >= todayParts.dateKey) {
+            targetKey = trips[t].startDate;
+            title = trips[t].displayName || trips[t].title || 'D-Day';
+            break;
+          }
+        }
+      }
+
+      if (!targetKey) {
+        var nextHol = getNextUpcomingHoliday(todayParts.dateKey, 365);
+        if (nextHol) {
+          targetKey = nextHol.dateKey;
+          title = nextHol.title;
+        }
+      }
+
+      if (!targetKey) {
+        targetKey = toDateKey(todayParts.year + 1, 1, 1);
+        title = '신정';
+      }
+
+      var diff = diffDateKeys(todayParts.dateKey, targetKey);
+      var p = parseDateKey(targetKey);
+      var dateDot = String(p.year) + '.' + pad2(p.month) + '.' + pad2(p.day);
+      var badge =
+        diff === 0 ? 'D-Day' : diff > 0 ? 'D-' + String(diff) : 'D+' + String(Math.abs(diff));
+
+      return { title: title, dateLabel: dateDot, badge: badge };
+    },
+    [deskCalData, todayParts.dateKey, todayParts.year]
+  );
+
+  var nextMonthDate = new Date(todayParts.year, todayParts.month, 1);
+  var nextMonthTitle =
+    MONTHS_LONG[nextMonthDate.getMonth()] + ' ' + String(nextMonthDate.getFullYear());
 
   return (
     <div
@@ -1752,11 +2207,630 @@ function DashboardShell(props: DashboardShellProps) {
           transform: 'translate3d(0, ' + String(trackOffsetPx) + 'px, 0)',
         }}
       >
-        {/* Slide 0: Desket-style Home (Flip Clock + Weather/AQI/D-Day + Calendar) */}
-        {enabledSlides[0] ? (
+        {/* Slide 0 (NEW First Screen): Desket-style Clock, Weather, AQI, D-Day & Monthly Calendar */}
+        {enabledSlides[DESKET_SLIDE] ? (
         <section
-          class={'carousel-slide weather-slide desk-home-slide theme-' + themeMode}
-          aria-hidden={activeSlide !== 0}
+          class="carousel-slide desk-first-slide"
+          aria-hidden={activeSlide !== DESKET_SLIDE}
+          style={{
+            backgroundColor: '#08090c',
+            color: '#f8fafc',
+            boxSizing: 'border-box',
+          }}
+        >
+          <main
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'minmax(0, 1.22fr) minmax(0, 0.95fr)',
+              gap: '20px',
+              width: '100%',
+              height: '100%',
+              padding: '22px 68px 22px 24px',
+              boxSizing: 'border-box',
+            }}
+          >
+            {/* Left Column: Flip Clock (top) + Weather / PM / D-Day (bottom) */}
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '16px',
+                minWidth: 0,
+                minHeight: 0,
+              }}
+            >
+              {/* Flip Clock */}
+              <div
+                aria-label="Current time"
+                style={{
+                  flex: '1 1 0',
+                  minHeight: 0,
+                  display: 'grid',
+                  gridTemplateColumns: '1fr 1fr',
+                  gap: '16px',
+                }}
+              >
+                {/* Hour Tile */}
+                <div
+                  style={{
+                    position: 'relative',
+                    background: '#14161b',
+                    borderRadius: '22px',
+                    border: '1px solid rgba(255, 255, 255, 0.06)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    overflow: 'hidden',
+                  }}
+                >
+                  {flipPeriod ? (
+                    <span
+                      style={{
+                        position: 'absolute',
+                        top: '16px',
+                        left: '20px',
+                        fontSize: '18px',
+                        fontWeight: 800,
+                        letterSpacing: '0.06em',
+                        color: 'rgba(255, 255, 255, 0.82)',
+                        zIndex: 2,
+                      }}
+                    >
+                      {flipPeriod}
+                    </span>
+                  ) : null}
+                  <span
+                    style={{
+                      fontSize: 'clamp(92px, 14.5vw, 172px)',
+                      fontWeight: 800,
+                      lineHeight: 1,
+                      color: '#f1f5f9',
+                      fontVariantNumeric: 'tabular-nums',
+                      letterSpacing: '-0.03em',
+                    }}
+                  >
+                    {flipHourStr}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      position: 'absolute',
+                      left: 0,
+                      right: 0,
+                      top: '50%',
+                      height: '3px',
+                      backgroundColor: '#08090c',
+                      transform: 'translateY(-1.5px)',
+                    }}
+                  />
+                </div>
+
+                {/* Minute Tile */}
+                <div
+                  style={{
+                    position: 'relative',
+                    background: '#14161b',
+                    borderRadius: '22px',
+                    border: '1px solid rgba(255, 255, 255, 0.06)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 'clamp(92px, 14.5vw, 172px)',
+                      fontWeight: 800,
+                      lineHeight: 1,
+                      color: '#f1f5f9',
+                      fontVariantNumeric: 'tabular-nums',
+                      letterSpacing: '-0.03em',
+                    }}
+                  >
+                    {flipMinStr}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      position: 'absolute',
+                      left: 0,
+                      right: 0,
+                      top: '50%',
+                      height: '3px',
+                      backgroundColor: '#08090c',
+                      transform: 'translateY(-1.5px)',
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Bottom Widgets: Weather Card (left) + PM & D-Day Stack (right) */}
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: '1.08fr 1fr',
+                  gap: '14px',
+                  height: '206px',
+                  flexShrink: 0,
+                }}
+              >
+                {/* Weather Card */}
+                <div
+                  style={{
+                    background: '#14161b',
+                    borderRadius: '20px',
+                    border: '1px solid rgba(255, 255, 255, 0.06)',
+                    padding: '16px 18px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                      flex: '1 1 auto',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        gap: '8px',
+                        minWidth: '72px',
+                      }}
+                    >
+                      <DesketWeatherIcon
+                        code={homeWeather ? homeWeather.weatherCode : undefined}
+                        isDay={isHomeDaytime}
+                      />
+                      <span
+                        style={{
+                          fontSize: '14px',
+                          fontWeight: 600,
+                          color: 'rgba(255, 255, 255, 0.85)',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {getKoreanWeatherLabel(
+                          homeWeather ? homeWeather.weatherCode : undefined
+                        )}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'flex-end',
+                        gap: '8px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: ' flex-start', gap: '2px' }}>
+                        <span
+                          style={{
+                            fontSize: '42px',
+                            fontWeight: 800,
+                            lineHeight: 1,
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
+                          {deskWeatherInfo.tempDisplay}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: '18px',
+                            fontWeight: 600,
+                            color: 'rgba(255, 255, 255, 0.72)',
+                            marginTop: '4px',
+                          }}
+                        >
+                          °{units}
+                        </span>
+                      </div>
+                      <span
+                        style={{
+                          fontSize: '20px',
+                          fontWeight: 700,
+                          color: 'rgba(255, 255, 255, 0.78)',
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {deskWeatherInfo.humidityDisplay}{' '}
+                        <span style={{ fontSize: '14px', fontWeight: 500, opacity: 0.75 }}>%</span>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                      paddingTop: '8px',
+                      borderTop: '1px solid rgba(255, 255, 255, 0.06)',
+                      fontSize: '12px',
+                      color: 'rgba(255, 255, 255, 0.55)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={handleManualGpsRefresh}
+                      title="현재 GPS 위치 갱신"
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        padding: 0,
+                        color: 'rgba(255, 255, 255, 0.72)',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      <span>{homeCity ? homeCity.name : 'Glance'}</span>
+                      <span style={{ opacity: 0.7 }}>· {gpsBadgeText}</span>
+                    </button>
+                    <span style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
+                      {pad2(todayParts.month)}-{pad2(todayParts.day)} {pad2(homeClock.hour24)}:
+                      {pad2(homeClock.minute)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Right Stack: PM10/PM2.5 Gauges + D-Day */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateRows: '1.15fr 0.85fr',
+                    gap: '12px',
+                  }}
+                >
+                  {/* PM10 & PM2.5 Card */}
+                  <div
+                    style={{
+                      background: '#14161b',
+                      borderRadius: '18px',
+                      border: '1px solid rgba(255, 255, 255, 0.06)',
+                      padding: '10px 14px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-around',
+                    }}
+                  >
+                    <PmArcGauge label="PM10" value={pm10Val} isPm25={false} />
+                    <PmArcGauge label="PM2.5" value={pm25Val} isPm25={true} />
+                  </div>
+
+                  {/* D-Day Card */}
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={function () {
+                      handleManualSlideSelect(CALENDAR_SLIDE);
+                    }}
+                    title="탭하여 전체 캘린더 보기"
+                    style={{
+                      background: '#14161b',
+                      borderRadius: '18px',
+                      border: '1px solid rgba(255, 255, 255, 0.06)',
+                      padding: '12px 16px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '3px',
+                        minWidth: 0,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: '13px',
+                          fontWeight: 700,
+                          color: 'rgba(255, 255, 255, 0.85)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {ddayInfo.title}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: '11px',
+                          color: 'rgba(255, 255, 255, 0.36)',
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {ddayInfo.dateLabel}
+                      </span>
+                    </div>
+                    <strong
+                      style={{
+                        fontSize: '26px',
+                        fontWeight: 800,
+                        color: '#f8fafc',
+                        fontVariantNumeric: 'tabular-nums',
+                        letterSpacing: '-0.02em',
+                        whiteSpace: 'nowrap',
+                        marginLeft: '8px',
+                      }}
+                    >
+                      {ddayInfo.badge}
+                    </strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Right Column: Clean Desket-style Monthly Calendar + Today's Schedule */}
+            <aside
+              aria-label="Monthly calendar"
+              onClick={function () {
+                handleManualSlideSelect(CALENDAR_SLIDE);
+              }}
+              title="탭하여 전체 캘린더 열기"
+              style={{
+                background: '#111318',
+                borderRadius: '22px',
+                border: '1px solid rgba(255, 255, 255, 0.06)',
+                padding: '22px 24px',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                minWidth: 0,
+                minHeight: 0,
+                cursor: 'pointer',
+              }}
+            >
+              {/* Month Title & Refresh */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: '12px',
+                }}
+              >
+                <div style={{ fontSize: '22px', fontWeight: 700, color: '#f1f5f9' }}>
+                  {MONTHS_LONG[todayParts.month - 1]} {todayParts.year}
+                </div>
+                <button
+                  type="button"
+                  onClick={function (e: MouseEvent) {
+                    e.stopPropagation();
+                    handleRefresh();
+                  }}
+                  title="새로고침"
+                  style={{
+                    background: 'rgba(255, 255, 255, 0.06)',
+                    border: '1px solid rgba(255, 255, 255, 0.1)',
+                    borderRadius: '999px',
+                    color: 'rgba(255, 255, 255, 0.7)',
+                    fontSize: '12px',
+                    padding: '4px 10px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  ↻
+                </button>
+              </div>
+
+              {/* Weekdays Header (S M T W T F S) */}
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(7, 1fr)',
+                  textAlign: 'center',
+                  marginBottom: '8px',
+                }}
+              >
+                {DESKET_WEEKDAYS_SUN.map(function (wd, idx) {
+                  var wdColor =
+                    idx === 0
+                      ? '#f97316'
+                      : idx === 6
+                        ? 'rgba(148, 163, 184, 0.85)'
+                        : 'rgba(148, 163, 184, 0.6)';
+                  return (
+                    <div
+                      key={String(idx)}
+                      style={{
+                        fontSize: '13px',
+                        fontWeight: 700,
+                        color: wdColor,
+                        padding: '4px 0',
+                      }}
+                    >
+                      {wd}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* 6-Week Date Grid */}
+              <div
+                style={{
+                  flex: '1 1 auto',
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(7, 1fr)',
+                  gridTemplateRows: 'repeat(6, 1fr)',
+                  alignItems: 'center',
+                  textAlign: 'center',
+                  gap: '2px',
+                }}
+              >
+                {deskCalendarCells.map(function (cell) {
+                  var hol = deskHolidaysByDate[cell.dateKey];
+                  var isHolidayOff = Boolean(hol && hol.isDayOff);
+                  var dayEvents = deskEventsByDate[cell.dateKey] || [];
+                  var hasEvents = dayEvents.length > 0;
+
+                  var numColor = '#e2e8f0';
+                  if (!cell.inCurrentMonth) {
+                    numColor = 'rgba(255, 255, 255, 0.16)';
+                  } else if (isHolidayOff || cell.weekday === 0) {
+                    numColor = '#f97316';
+                  } else if (cell.weekday === 6) {
+                    numColor = '#94a3b8';
+                  }
+
+                  return (
+                    <div
+                      key={cell.dateKey}
+                      style={{
+                        position: 'relative',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        height: '100%',
+                      }}
+                    >
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          width: '36px',
+                          height: '36px',
+                          borderRadius: '10px',
+                          border: cell.isToday
+                            ? '2px solid rgba(255, 255, 255, 0.9)'
+                            : '2px solid transparent',
+                          fontSize: '18px',
+                          fontWeight: cell.isToday ? 800 : 700,
+                          color: numColor,
+                          fontVariantNumeric: 'tabular-nums',
+                          boxSizing: 'border-box',
+                        }}
+                      >
+                        {cell.day}
+                      </span>
+                      {hasEvents && cell.inCurrentMonth ? (
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            width: '4px',
+                            height: '4px',
+                            borderRadius: '999px',
+                            backgroundColor: dayEvents[0].color || '#38bdf8',
+                            marginTop: '1px',
+                          }}
+                        />
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Footer: Today's Synced Events or Next Month Label */}
+              <div
+                style={{
+                  marginTop: '12px',
+                  paddingTop: '12px',
+                  borderTop: '1px solid rgba(255, 255, 255, 0.06)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px',
+                }}
+              >
+                {todayHoliday ? (
+                  <div
+                    style={{
+                      fontSize: '13px',
+                      fontWeight: 700,
+                      color: '#f97316',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    • {todayHoliday.title}
+                  </div>
+                ) : null}
+
+                {todaySyncedEvents.slice(0, 2).map(function (ev) {
+                  return (
+                    <div
+                      key={ev.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        fontSize: '13px',
+                        color: 'rgba(255, 255, 255, 0.82)',
+                        overflow: 'hidden',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: '6px',
+                          height: '6px',
+                          borderRadius: '999px',
+                          backgroundColor: ev.color || '#38bdf8',
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span
+                        style={{
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {ev.allDay ? '종일' : ev.startTime || ''} {ev.title}
+                      </span>
+                    </div>
+                  );
+                })}
+
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    fontSize: '16px',
+                    fontWeight: 600,
+                    color: 'rgba(255, 255, 255, 0.34)',
+                    marginTop: todayHoliday || todaySyncedEvents.length > 0 ? '2px' : '0',
+                  }}
+                >
+                  <span>{nextMonthTitle}</span>
+                  <span style={{ fontSize: '12px' }}>전체 일정 ›</span>
+                </div>
+              </div>
+            </aside>
+          </main>
+        </section>
+        ) : null}
+
+        {/* Slide 1 (Original First Screen Preserved): Weather Dashboard */}
+        {enabledSlides[WEATHER_SLIDE] ? (
+        <section
+          class={
+            'carousel-slide weather-slide theme-' +
+            themeMode +
+            (isMultiCityGrid ? ' weather-slide-multi' : '')
+          }
+          aria-hidden={activeSlide !== WEATHER_SLIDE}
         >
           <AtmosphereCanvas
             minutesSinceMidnight={canvasMinutes}
@@ -1767,285 +2841,129 @@ function DashboardShell(props: DashboardShellProps) {
             windKmh={canvasWindKmh}
             moonPhase={moonPhase}
             isNightQuiet={isNightQuiet}
-            animated={animEnabled && activeSlide === 0 && !ambientVisible}
+            animated={animEnabled && activeSlide === WEATHER_SLIDE && !ambientVisible}
           />
 
-          <main
-            class="dashboard-content desk-grid"
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'minmax(0, 1.15fr) minmax(0, 1fr)',
-              gap: '20px',
-              alignItems: 'stretch',
-              height: '100%',
-              padding: '18px 24px',
-              boxSizing: 'border-box',
-            }}
-          >
-            <div
-              class="desk-left"
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                gap: '16px',
-                minWidth: 0,
-              }}
-            >
-              <div
-                class="desk-flip-clock"
-                aria-label="Current time"
-                style={{
-                  position: 'relative',
-                  flex: '1 1 auto',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '14px',
-                  background: 'rgba(10, 15, 25, 0.58)',
-                  borderRadius: '20px',
-                  border: '1px solid rgba(255, 255, 255, 0.12)',
-                  padding: '18px',
-                }}
-              >
-                {flipClock.period ? (
-                  <span
-                    style={{
-                      position: 'absolute',
-                      top: '14px',
-                      left: '18px',
-                      fontSize: '13px',
-                      fontWeight: 700,
-                      letterSpacing: '0.08em',
-                      color: 'rgba(255, 255, 255, 0.72)',
-                    }}
-                  >
-                    {flipClock.period}
-                  </span>
-                ) : null}
-
-                <div
-                  style={{
-                    position: 'absolute',
-                    top: '12px',
-                    right: '14px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    zIndex: 2,
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={handleManualGpsRefresh}
-                    title="현재 GPS 위치로 가장 가까운 도시 찾기"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                      padding: '5px 10px',
-                      borderRadius: '999px',
-                      border:
-                        gpsStatus === 'denied' || rawCities.length <= 1
-                          ? '1px solid rgba(251, 191, 36, 0.55)'
-                          : '1px solid rgba(255, 255, 255, 0.24)',
-                      background: 'rgba(15, 23, 42, 0.45)',
-                      color: '#ffffff',
-                      fontSize: '12px',
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    <span aria-hidden="true">📍</span>
-                    <span>{gpsBadgeText}</span>
-                  </button>
-                  <TopControls
-                    animEnabled={animEnabled}
-                    units={units}
-                    isRefreshing={isRefreshing}
-                    onToggleAnim={handleToggleAnim}
-                    onToggleUnits={handleToggleUnits}
-                    onRefresh={handleRefresh}
-                  />
-                </div>
-
-                {(['hour', 'minute'] as const).map(function (part) {
-                  var val = part === 'hour' ? flipClock.hour : flipClock.minute;
-                  return (
-                    <div
-                      key={part}
-                      style={{
-                        position: 'relative',
-                        flex: '1 1 0',
-                        maxWidth: '220px',
-                        height: '100%',
-                        maxHeight: '280px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        background: 'rgba(255, 255, 255, 0.06)',
-                        borderRadius: '16px',
-                        color: '#ffffff',
-                        fontSize: 'clamp(76px, 13vw, 156px)',
-                        fontWeight: 700,
-                        lineHeight: 1,
-                        fontVariantNumeric: 'tabular-nums',
-                        overflow: 'hidden',
-                      }}
-                    >
-                      <span>{val}</span>
-                      <span
-                        aria-hidden="true"
+          <main class="dashboard-content">
+            {activeCity ? (
+              <div class="active-stage" key={activeCity.id}>
+                <HeroSpotlight
+                  city={activeCity}
+                  weather={activeWeather}
+                  clock={activeClock}
+                  units={units}
+                  timeFormat={timeFormat}
+                  isStale={isStale}
+                  controls={
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <button
+                        type="button"
+                        onClick={handleManualGpsRefresh}
+                        title="현재 GPS 위치로 가장 가까운 도시 찾기"
                         style={{
-                          position: 'absolute',
-                          left: 0,
-                          right: 0,
-                          top: '50%',
-                          height: '2px',
-                          background: 'rgba(0, 0, 0, 0.45)',
-                          transform: 'translateY(-1px)',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          padding: '5px 10px',
+                          borderRadius: '999px',
+                          border:
+                            gpsStatus === 'denied' || rawCities.length <= 1
+                              ? '1px solid rgba(251, 191, 36, 0.55)'
+                              : '1px solid rgba(255, 255, 255, 0.24)',
+                          background: 'rgba(15, 23, 42, 0.36)',
+                          color: '#ffffff',
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                          whiteSpace: 'nowrap',
+                          flexShrink: 0,
                         }}
+                      >
+                        <span aria-hidden="true">📍</span>
+                        <span>{gpsBadgeText}</span>
+                      </button>
+                      <TopControls
+                        animEnabled={animEnabled}
+                        units={units}
+                        isRefreshing={isRefreshing}
+                        onToggleAnim={handleToggleAnim}
+                        onToggleUnits={handleToggleUnits}
+                        onRefresh={handleRefresh}
                       />
+                    </div>
+                  }
+                />
+                <InsightsBand
+                  weather={activeWeather}
+                  units={units}
+                />
+              </div>
+            ) : (
+              <div class="boot-state">
+                <div class="boot-title">Glance</div>
+                <div class="boot-sub">
+                  {loadError
+                    ? 'Waiting for connection (' + loadError + ')…'
+                    : 'Loading atmospheric data…'}
+                </div>
+              </div>
+            )}
+
+            {cityRows.length > 0 ? (
+              <section class="cities-grid" aria-label="Cities">
+                {cityRows.map(function (rowCities, rowIdx) {
+                  var rowClass =
+                    cities.length >= 4
+                      ? 'cities-row cities-row-compact'
+                      : 'cities-row';
+                  if (rowIdx > 0) {
+                    rowClass += ' cities-row-next';
+                  }
+                  return (
+                    <div class={rowClass} key={'city-row-' + String(rowIdx)}>
+                      {rowCities.map(function (city, colIdx) {
+                        var globalIdx = rowIdx * 4 + colIdx;
+                        var cityWeather = weatherById[city.id];
+                        var cityClock = getCityClock(
+                          nowMs,
+                          cityWeather ? cityWeather.utcOffsetSeconds : undefined,
+                          timeFormat
+                        );
+                        var isSelected = Boolean(
+                          activeCity && activeCity.id === city.id
+                        );
+                        return (
+                          <CityCard
+                            key={city.id}
+                            city={city}
+                            weather={cityWeather}
+                            clock={cityClock}
+                            homeDaySerial={homeClock.daySerial}
+                            homeOffsetSeconds={
+                              homeWeather ? homeWeather.utcOffsetSeconds : 0
+                            }
+                            units={units}
+                            isHome={globalIdx === 0}
+                            isSelected={isSelected}
+                            compact={cities.length >= 4}
+                            onSelect={handleSelectCity}
+                          />
+                        );
+                      })}
                     </div>
                   );
                 })}
-              </div>
-
-              <div
-                class="desk-bottom-widgets"
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: '1.25fr 1fr',
-                  gap: '12px',
-                }}
-              >
-                <div
-                  style={{
-                    background: 'rgba(10, 15, 25, 0.58)',
-                    borderRadius: '16px',
-                    border: '1px solid rgba(255, 255, 255, 0.12)',
-                    padding: '14px 16px',
-                    color: '#ffffff',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-between',
-                    gap: '8px',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'baseline', gap: '12px' }}>
-                    <span style={{ fontSize: '36px', fontWeight: 700, lineHeight: 1 }}>
-                      {metrics.temp !== null
-                        ? String(Math.round(metrics.temp)) + '°' + units
-                        : '--°'}
-                    </span>
-                    <span style={{ fontSize: '16px', opacity: 0.85 }}>
-                      {metrics.humidity !== null ? String(Math.round(metrics.humidity)) + '%' : '--%'}
-                    </span>
-                  </div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      fontSize: '13px',
-                      opacity: 0.8,
-                    }}
-                  >
-                    <span>{activeCity ? activeCity.name : 'Glance'}</span>
-                    <span>
-                      {activeDesc ? activeDesc.label : isStale || loadError ? 'Offline' : ''}
-                    </span>
-                  </div>
-                </div>
-
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateRows: '1fr 1fr',
-                    gap: '10px',
-                  }}
-                >
-                  <div
-                    style={{
-                      background: 'rgba(10, 15, 25, 0.58)',
-                      borderRadius: '14px',
-                      border: '1px solid rgba(255, 255, 255, 0.12)',
-                      padding: '10px 14px',
-                      color: '#ffffff',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      fontSize: '13px',
-                      fontWeight: 600,
-                    }}
-                  >
-                    <span>PM10 {metrics.pm10 !== null ? Math.round(metrics.pm10) : '--'}</span>
-                    <span>PM2.5 {metrics.pm25 !== null ? Math.round(metrics.pm25) : '--'}</span>
-                  </div>
-
-                  <div
-                    style={{
-                      background: 'rgba(10, 15, 25, 0.58)',
-                      borderRadius: '14px',
-                      border: '1px solid rgba(255, 255, 255, 0.12)',
-                      padding: '10px 14px',
-                      color: '#ffffff',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                    }}
-                  >
-                    <span style={{ fontSize: '13px', opacity: 0.8 }}>{DDAY_TITLE}</span>
-                    <strong style={{ fontSize: '20px', fontVariantNumeric: 'tabular-nums' }}>
-                      {ddayLabel}
-                    </strong>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <aside
-              class="desk-right"
-              aria-label="Calendar preview"
-              style={{
-                background: 'rgba(10, 15, 25, 0.58)',
-                borderRadius: '20px',
-                border: '1px solid rgba(255, 255, 255, 0.12)',
-                overflow: 'hidden',
-                minWidth: 0,
-              }}
-            >
-              <CalendarDashboard
-                isActive={activeSlide === 0 && !ambientVisible}
-                preload={preloadReady && !ambientVisible}
-                nowMs={nowMs}
-                timeFormat={timeFormat}
-                tripCountdownDays={
-                  data && data.config && data.config.calendar
-                    ? data.config.calendar.tripCountdownDays
-                    : undefined
-                }
-                holidayCountdownDays={
-                  data && data.config && data.config.calendar
-                    ? data.config.calendar.holidayCountdownDays
-                    : undefined
-                }
-                idleResetSeconds={idleResetSec}
-                activityTick={activityTick}
-                isRefreshing={isRefreshing}
-                onRefresh={handleRefresh}
-                onUnauthorized={props.onUnauthorized}
-              />
-            </aside>
+              </section>
+            ) : null}
           </main>
         </section>
         ) : null}
 
-        {/* Slide 1: Stocks Dashboard */}
-        {enabledSlides[1] ? (
-        <section class="carousel-slide" aria-hidden={activeSlide !== 1}>
+        {/* Slide 2: Stocks Dashboard */}
+        {enabledSlides[STOCKS_SLIDE] ? (
+        <section class="carousel-slide" aria-hidden={activeSlide !== STOCKS_SLIDE}>
           <StocksDashboard
-            isActive={activeSlide === 1 && !ambientVisible}
+            isActive={activeSlide === STOCKS_SLIDE && !ambientVisible}
             preload={preloadReady && !ambientVisible}
             timeFormat={timeFormat}
             cardMetric={stockMetric}
@@ -2067,11 +2985,12 @@ function DashboardShell(props: DashboardShellProps) {
           />
         </section>
         ) : null}
-        {/* Slide 2: Calendar Dashboard */}
-        {enabledSlides[2] ? (
-        <section class="carousel-slide" aria-hidden={activeSlide !== 2}>
+
+        {/* Slide 3: Calendar Dashboard */}
+        {enabledSlides[CALENDAR_SLIDE] ? (
+        <section class="carousel-slide" aria-hidden={activeSlide !== CALENDAR_SLIDE}>
           <CalendarDashboard
-            isActive={activeSlide === 2 && !ambientVisible}
+            isActive={activeSlide === CALENDAR_SLIDE && !ambientVisible}
             preload={preloadReady && !ambientVisible}
             nowMs={nowMs}
             timeFormat={timeFormat}
@@ -2093,11 +3012,12 @@ function DashboardShell(props: DashboardShellProps) {
           />
         </section>
         ) : null}
-        {/* Slide 3: World Day/Night Map & FX */}
-        {enabledSlides[3] ? (
-        <section class="carousel-slide" aria-hidden={activeSlide !== 3}>
+
+        {/* Slide 4: World Day/Night Map & FX */}
+        {enabledSlides[WORLD_SLIDE] ? (
+        <section class="carousel-slide" aria-hidden={activeSlide !== WORLD_SLIDE}>
           <WorldDashboard
-            isActive={activeSlide === 3 && !ambientVisible}
+            isActive={activeSlide === WORLD_SLIDE && !ambientVisible}
             preload={preloadReady && !ambientVisible}
             cities={cities}
             fxPairs={fxPairs}
@@ -2114,7 +3034,8 @@ function DashboardShell(props: DashboardShellProps) {
           />
         </section>
         ) : null}
-        {/* Slide 4: Headlines (configurable RSS feeds) */}
+
+        {/* Slide 5: Headlines (configurable RSS feeds) */}
         {enabledSlides[NEWS_SLIDE] ? (
         <section class="carousel-slide" aria-hidden={activeSlide !== NEWS_SLIDE}>
           <NewsDashboard
@@ -2127,7 +3048,8 @@ function DashboardShell(props: DashboardShellProps) {
           />
         </section>
         ) : null}
-        {/* Slide 5: Photos Frame */}
+
+        {/* Slide 6: Photos Frame */}
         {enabledSlides[PHOTOS_SLIDE] ? (
         <section class="carousel-slide" aria-hidden={activeSlide !== PHOTOS_SLIDE}>
           <PhotosDashboard
@@ -2164,26 +3086,65 @@ function DashboardShell(props: DashboardShellProps) {
           }
           aria-label="Switch dashboard"
         >
-        {enabledSlides[0] ? (
+        {enabledSlides[DESKET_SLIDE] ? (
         <button
           type="button"
           class={
-            activeSlide === 0
+            activeSlide === DESKET_SLIDE
               ? isRotatePaused
                 ? 'rail-btn rail-btn-active rail-btn-paused'
                 : 'rail-btn rail-btn-active'
               : 'rail-btn'
           }
           onClick={function () {
-            handleManualSlideSelect(0);
+            handleManualSlideSelect(DESKET_SLIDE);
           }}
           title={
-            activeSlide === 0 && isRotatePaused
+            activeSlide === DESKET_SLIDE && isRotatePaused
+              ? 'Desket Clock (auto-rotate paused)'
+              : 'Desket Clock & Calendar'
+          }
+          aria-label="Desket Clock and Calendar"
+          aria-current={activeSlide === DESKET_SLIDE ? 'page' : undefined}
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            class="ctrl-svg"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="9.5" />
+            <polyline points="12 7 12 12 15.5 14" />
+          </svg>
+        </button>
+        ) : null}
+
+        {enabledSlides[WEATHER_SLIDE] ? (
+        <button
+          type="button"
+          class={
+            activeSlide === WEATHER_SLIDE
+              ? isRotatePaused
+                ? 'rail-btn rail-btn-active rail-btn-paused'
+                : 'rail-btn rail-btn-active'
+              : 'rail-btn'
+          }
+          onClick={function () {
+            handleManualSlideSelect(WEATHER_SLIDE);
+          }}
+          title={
+            activeSlide === WEATHER_SLIDE && isRotatePaused
               ? 'Weather (auto-rotate paused)'
               : 'Weather dashboard'
           }
           aria-label="Weather dashboard"
-          aria-current={activeSlide === 0 ? 'page' : undefined}
+          aria-current={activeSlide === WEATHER_SLIDE ? 'page' : undefined}
         >
           <svg
             width="15"
@@ -2206,26 +3167,26 @@ function DashboardShell(props: DashboardShellProps) {
         </button>
         ) : null}
 
-        {enabledSlides[1] ? (
+        {enabledSlides[STOCKS_SLIDE] ? (
         <button
           type="button"
           class={
-            activeSlide === 1
+            activeSlide === STOCKS_SLIDE
               ? isRotatePaused
                 ? 'rail-btn rail-btn-active rail-btn-paused'
                 : 'rail-btn rail-btn-active'
               : 'rail-btn'
           }
           onClick={function () {
-            handleManualSlideSelect(1);
+            handleManualSlideSelect(STOCKS_SLIDE);
           }}
           title={
-            activeSlide === 1 && isRotatePaused
+            activeSlide === STOCKS_SLIDE && isRotatePaused
               ? 'Stocks (auto-rotate paused)'
               : 'Stocks dashboard'
           }
           aria-label="Stocks dashboard"
-          aria-current={activeSlide === 1 ? 'page' : undefined}
+          aria-current={activeSlide === STOCKS_SLIDE ? 'page' : undefined}
         >
           <svg
             width="15"
@@ -2245,26 +3206,26 @@ function DashboardShell(props: DashboardShellProps) {
         </button>
         ) : null}
 
-        {enabledSlides[2] ? (
+        {enabledSlides[CALENDAR_SLIDE] ? (
         <button
           type="button"
           class={
-            activeSlide === 2
+            activeSlide === CALENDAR_SLIDE
               ? isRotatePaused
                 ? 'rail-btn rail-btn-active rail-btn-paused'
                 : 'rail-btn rail-btn-active'
               : 'rail-btn'
           }
           onClick={function () {
-            handleManualSlideSelect(2);
+            handleManualSlideSelect(CALENDAR_SLIDE);
           }}
           title={
-            activeSlide === 2 && isRotatePaused
+            activeSlide === CALENDAR_SLIDE && isRotatePaused
               ? 'Calendar (auto-rotate paused)'
               : 'Calendar dashboard'
           }
           aria-label="Calendar dashboard"
-          aria-current={activeSlide === 2 ? 'page' : undefined}
+          aria-current={activeSlide === CALENDAR_SLIDE ? 'page' : undefined}
         >
           <svg
             width="14"
@@ -2286,26 +3247,26 @@ function DashboardShell(props: DashboardShellProps) {
         </button>
         ) : null}
 
-        {enabledSlides[3] ? (
+        {enabledSlides[WORLD_SLIDE] ? (
         <button
           type="button"
           class={
-            activeSlide === 3
+            activeSlide === WORLD_SLIDE
               ? isRotatePaused
                 ? 'rail-btn rail-btn-active rail-btn-paused'
                 : 'rail-btn rail-btn-active'
               : 'rail-btn'
           }
           onClick={function () {
-            handleManualSlideSelect(3);
+            handleManualSlideSelect(WORLD_SLIDE);
           }}
           title={
-            activeSlide === 3 && isRotatePaused
+            activeSlide === WORLD_SLIDE && isRotatePaused
               ? 'World Map (auto-rotate paused)'
               : 'World Map dashboard'
           }
           aria-label="World Map dashboard"
-          aria-current={activeSlide === 3 ? 'page' : undefined}
+          aria-current={activeSlide === WORLD_SLIDE ? 'page' : undefined}
         >
           <svg
             width="14"
