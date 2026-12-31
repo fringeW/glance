@@ -70,107 +70,6 @@ export function buildMonthGridMonday(
 }
 
 // ============================================================================
-// Built-in US Holidays (works for any past or future year)
-// ============================================================================
-
-function nthWeekdayOfMonth(
-  year: number,
-  month: number, // 1-12
-  weekday: number, // 0=Sun..6=Sat
-  n: number // 1-based positive, or -1 for last
-): number {
-  if (n > 0) {
-    var firstWd = new Date(year, month - 1, 1).getDay();
-    var diff = (weekday - firstWd + 7) % 7;
-    return 1 + diff + (n - 1) * 7;
-  }
-  var lastDay = new Date(year, month, 0).getDate();
-  var lastWd = new Date(year, month - 1, lastDay).getDay();
-  var back = (lastWd - weekday + 7) % 7;
-  return lastDay - back;
-}
-
-export interface USHolidayInfo {
-  title: string;
-  isDayOff: boolean;
-}
-
-function addObservedFederalHoliday(
-  map: { [dateKey: string]: USHolidayInfo },
-  year: number,
-  month: number,
-  day: number,
-  title: string
-): void {
-  var key = toDateKey(year, month, day);
-  map[key] = { title: title, isDayOff: true };
-  var wd = new Date(year, month - 1, day).getDay();
-  if (wd === 6) {
-    // Saturday -> observed on Friday
-    var fri = new Date(year, month - 1, day - 1);
-    map[toDateKey(fri.getFullYear(), fri.getMonth() + 1, fri.getDate())] = {
-      title: title + ' (Observed)',
-      isDayOff: true,
-    };
-  } else if (wd === 0) {
-    // Sunday -> observed on Monday
-    var mon = new Date(year, month - 1, day + 1);
-    map[toDateKey(mon.getFullYear(), mon.getMonth() + 1, mon.getDate())] = {
-      title: title + ' (Observed)',
-      isDayOff: true,
-    };
-  }
-}
-
-export function getUSHolidaysForYear(year: number): { [dateKey: string]: USHolidayInfo } {
-  var map: { [dateKey: string]: USHolidayInfo } = {};
-  // Christmas Eve (observance, may be upgraded if Dec 25 falls on Saturday)
-  map[toDateKey(year, 12, 24)] = { title: 'Christmas Eve', isDayOff: false };
-
-  // 11 Official US Federal Holidays (day off)
-  addObservedFederalHoliday(map, year, 1, 1, "New Year's Day");
-  map[toDateKey(year, 1, nthWeekdayOfMonth(year, 1, 1, 3))] = {
-    title: 'MLK Jr. Day',
-    isDayOff: true,
-  };
-  map[toDateKey(year, 2, nthWeekdayOfMonth(year, 2, 1, 3))] = {
-    title: "Presidents' Day",
-    isDayOff: true,
-  };
-  map[toDateKey(year, 5, nthWeekdayOfMonth(year, 5, 1, -1))] = {
-    title: 'Memorial Day',
-    isDayOff: true,
-  };
-  if (year >= 2021) {
-    addObservedFederalHoliday(map, year, 6, 19, 'Juneteenth');
-  }
-  addObservedFederalHoliday(map, year, 7, 4, 'Independence Day');
-  map[toDateKey(year, 9, nthWeekdayOfMonth(year, 9, 1, 1))] = {
-    title: 'Labor Day',
-    isDayOff: true,
-  };
-  map[toDateKey(year, 10, nthWeekdayOfMonth(year, 10, 1, 2))] = {
-    title: 'Indigenous Peoples Day',
-    isDayOff: true,
-  };
-  addObservedFederalHoliday(map, year, 11, 11, 'Veterans Day');
-  map[toDateKey(year, 11, nthWeekdayOfMonth(year, 11, 4, 4))] = {
-    title: 'Thanksgiving',
-    isDayOff: true,
-  };
-  addObservedFederalHoliday(map, year, 12, 25, 'Christmas Day');
-
-  // If next year's Jan 1 is Saturday, Dec 31 of this year is New Year's Day (Observed)
-  if (new Date(year + 1, 0, 1).getDay() === 6) {
-    map[toDateKey(year, 12, 31)] = {
-      title: "New Year's Day (Observed)",
-      isDayOff: true,
-    };
-  }
-  return map;
-}
-
-// ============================================================================
 // 24절기 (1900 - 2100)
 // ============================================================================
 
@@ -209,7 +108,7 @@ function getSolarTerm(year: number, month: number, day: number): string {
 }
 
 // ============================================================================
-// Exact Lunar Calendar in Korean (1900 - 2100, Safari 12-safe)
+// Exact Lunar Calendar in Korean (1900 - 2100, KST 설날 합삭 보정 반영)
 // ============================================================================
 
 var LUNAR_INFO = [
@@ -225,7 +124,7 @@ var LUNAR_INFO = [
   0x04af5, 0x04970, 0x064b0, 0x074a3, 0x0ea50, 0x06b58, 0x055c0, 0x0ab60, 0x096d5, 0x092e0,
   0x0c960, 0x0d954, 0x0d4a0, 0x0da50, 0x07552, 0x056a0, 0x0abb7, 0x025d0, 0x092d0, 0x0cab5,
   0x0a950, 0x0b4a0, 0x0baa4, 0x0ad50, 0x055d9, 0x04ba0, 0x0a5b0, 0x15176, 0x052b0, 0x0a930,
-  0x07954, 0x06aa0, 0x0ad50, 0x05b52, 0x04b60, 0x0a6e6, 0x0a4e0, 0x0d260, 0x0ea65, 0x0d530,
+  0x07954, 0x06aa0, 0x0ad50, 0x05b52, 0x04b60, 0x0a6e6, 0x0a4f0, 0x05270, 0x06a65, 0x0d530,
   0x05aa0, 0x076a3, 0x096d0, 0x04afb, 0x04ad0, 0x0a4d0, 0x1d0b6, 0x0d250, 0x0d520, 0x0dd45,
   0x0b5a0, 0x056d0, 0x055b2, 0x049b0, 0x0a577, 0x0a4b0, 0x0aa50, 0x1b255, 0x06d20, 0x0ada0,
   0x14b63, 0x09370, 0x049f8, 0x04970, 0x064b0, 0x168a6, 0x0ea50, 0x06b20, 0x1a6c4, 0x0aae0,
@@ -293,8 +192,6 @@ export interface LunarDateInfo {
   isLastDayOfYear: boolean; // 섣달그믐 (last day of lunar month 12)
 }
 
-// Each date is computed once: the 3-month calendar strip asks for 126 dates
-// per render, and the computation walks lunar years from 1900.
 var lunarDateCache: { [key: number]: LunarDateInfo | null } = {};
 
 export function getChineseLunarDate(
@@ -363,7 +260,6 @@ function computeChineseLunarDate(
   var dayStr = LUNAR_DAYS[lDay - 1] || '';
   var solarTerm = getSolarTerm(year, month, day);
 
-  // 한국 기준 주요 음력 명절 및 세시풍속
   var festival = '';
   var festivalFull = '';
   if (!isLeap) {
@@ -419,6 +315,316 @@ function computeChineseLunarDate(
     isLeapMonth: isLeap,
     isLastDayOfYear: !isLeap && lMonth === 12 && lDay === lunarMonthDays(lYear, 12),
   };
+}
+
+// ============================================================================
+// 대한민국 국경일 · 법정 공휴일 · 대체공휴일 (CalendarDashboard 호환을 위해 export 명칭 유지)
+// ============================================================================
+
+export interface USHolidayInfo {
+  title: string;
+  isDayOff: boolean;
+}
+
+interface RawKoreanHoliday {
+  dateKey: string;
+  title: string;
+  subLabel: string;
+  subRule: 'weekend' | 'sunday' | 'none';
+  isDayOff: boolean;
+}
+
+var koreanHolidaysCache: { [year: number]: { [dateKey: string]: USHolidayInfo } } = {};
+
+export function getUSHolidaysForYear(year: number): { [dateKey: string]: USHolidayInfo } {
+  if (year < 1900 || year > 2100) {
+    return {};
+  }
+  if (koreanHolidaysCache[year]) {
+    return koreanHolidaysCache[year];
+  }
+  var computed = computeKoreanHolidaysForYear(year);
+  koreanHolidaysCache[year] = computed;
+  return computed;
+}
+
+function computeKoreanHolidaysForYear(year: number): { [dateKey: string]: USHolidayInfo } {
+  var rawList: RawKoreanHoliday[] = [];
+
+  // 1. 양력 국경일 및 법정 공휴일
+  rawList.push({
+    dateKey: toDateKey(year, 1, 1),
+    title: '신정',
+    subLabel: '신정',
+    subRule: 'none',
+    isDayOff: true,
+  });
+
+  rawList.push({
+    dateKey: toDateKey(year, 3, 1),
+    title: '삼일절',
+    subLabel: '삼일절',
+    subRule: year >= 2022 ? 'weekend' : 'none',
+    isDayOff: true,
+  });
+
+  if (year >= 2026) {
+    rawList.push({
+      dateKey: toDateKey(year, 5, 1),
+      title: '노동절',
+      subLabel: '노동절',
+      subRule: 'weekend',
+      isDayOff: true,
+    });
+  } else {
+    rawList.push({
+      dateKey: toDateKey(year, 5, 1),
+      title: '근로자의 날',
+      subLabel: '근로자의 날',
+      subRule: 'none',
+      isDayOff: false,
+    });
+  }
+
+  rawList.push({
+    dateKey: toDateKey(year, 5, 5),
+    title: '어린이날',
+    subLabel: '어린이날',
+    subRule: year >= 2014 ? 'weekend' : 'none',
+    isDayOff: true,
+  });
+
+  rawList.push({
+    dateKey: toDateKey(year, 6, 6),
+    title: '현충일',
+    subLabel: '현충일',
+    subRule: 'none',
+    isDayOff: true,
+  });
+
+  var isJeheonDayOff = year <= 2007 || year >= 2026;
+  rawList.push({
+    dateKey: toDateKey(year, 7, 17),
+    title: '제헌절',
+    subLabel: '제헌절',
+    subRule: year >= 2026 ? 'weekend' : 'none',
+    isDayOff: isJeheonDayOff,
+  });
+
+  rawList.push({
+    dateKey: toDateKey(year, 8, 15),
+    title: '광복절',
+    subLabel: '광복절',
+    subRule: year >= 2021 ? 'weekend' : 'none',
+    isDayOff: true,
+  });
+
+  rawList.push({
+    dateKey: toDateKey(year, 10, 3),
+    title: '개천절',
+    subLabel: '개천절',
+    subRule: year >= 2021 ? 'weekend' : 'none',
+    isDayOff: true,
+  });
+
+  var isHangeulDayOff = year <= 1990 || year >= 2013;
+  rawList.push({
+    dateKey: toDateKey(year, 10, 9),
+    title: '한글날',
+    subLabel: '한글날',
+    subRule: year >= 2021 ? 'weekend' : 'none',
+    isDayOff: isHangeulDayOff,
+  });
+
+  rawList.push({
+    dateKey: toDateKey(year, 12, 25),
+    title: '성탄절',
+    subLabel: '성탄절',
+    subRule: year >= 2023 ? 'weekend' : 'none',
+    isDayOff: true,
+  });
+
+  // 임기만료 전국 선거일
+  if (year === 2026) {
+    rawList.push({
+      dateKey: '2026-06-03',
+      title: '지방선거',
+      subLabel: '지방선거',
+      subRule: 'none',
+      isDayOff: true,
+    });
+  } else if (year === 2028) {
+    rawList.push({
+      dateKey: '2028-04-12',
+      title: '국회의원선거',
+      subLabel: '국회의원선거',
+      subRule: 'none',
+      isDayOff: true,
+    });
+  }
+
+  // 2. 음력 법정 공휴일 (설날 연휴 3일, 부처님오신날, 추석 연휴 3일)
+  var cursor = new Date(year, 0, 1);
+  while (cursor.getFullYear() === year) {
+    var cm = cursor.getMonth() + 1;
+    var cd = cursor.getDate();
+    var lunar = getChineseLunarDate(year, cm, cd);
+    if (lunar && !lunar.isLeapMonth) {
+      var dk = toDateKey(year, cm, cd);
+      if (lunar.isLastDayOfYear) {
+        rawList.push({
+          dateKey: dk,
+          title: '설날 연휴',
+          subLabel: '설날',
+          subRule: year >= 2014 ? 'sunday' : 'none',
+          isDayOff: true,
+        });
+      } else if (lunar.lunarMonth === 1 && lunar.lunarDay === 1) {
+        rawList.push({
+          dateKey: dk,
+          title: '설날',
+          subLabel: '설날',
+          subRule: year >= 2014 ? 'sunday' : 'none',
+          isDayOff: true,
+        });
+      } else if (lunar.lunarMonth === 1 && lunar.lunarDay === 2) {
+        rawList.push({
+          dateKey: dk,
+          title: '설날 연휴',
+          subLabel: '설날',
+          subRule: year >= 2014 ? 'sunday' : 'none',
+          isDayOff: true,
+        });
+      } else if (lunar.lunarMonth === 4 && lunar.lunarDay === 8) {
+        rawList.push({
+          dateKey: dk,
+          title: '부처님오신날',
+          subLabel: '부처님오신날',
+          subRule: year >= 2023 ? 'weekend' : 'none',
+          isDayOff: true,
+        });
+      } else if (lunar.lunarMonth === 8 && lunar.lunarDay === 14) {
+        rawList.push({
+          dateKey: dk,
+          title: '추석 연휴',
+          subLabel: '추석',
+          subRule: year >= 2014 ? 'sunday' : 'none',
+          isDayOff: true,
+        });
+      } else if (lunar.lunarMonth === 8 && lunar.lunarDay === 15) {
+        rawList.push({
+          dateKey: dk,
+          title: '추석',
+          subLabel: '추석',
+          subRule: year >= 2014 ? 'sunday' : 'none',
+          isDayOff: true,
+        });
+      } else if (lunar.lunarMonth === 8 && lunar.lunarDay === 16) {
+        rawList.push({
+          dateKey: dk,
+          title: '추석 연휴',
+          subLabel: '추석',
+          subRule: year >= 2014 ? 'sunday' : 'none',
+          isDayOff: true,
+        });
+      }
+    }
+    cursor.setDate(cursor.getDate() + 1);
+  }
+
+  // 3. 날짜별 병합 및 대체공휴일 계산
+  var byDate: { [key: string]: RawKoreanHoliday[] } = {};
+  for (var i = 0; i < rawList.length; i++) {
+    var entry = rawList[i];
+    if (!byDate[entry.dateKey]) {
+      byDate[entry.dateKey] = [];
+    }
+    byDate[entry.dateKey].push(entry);
+  }
+
+  var map: { [dateKey: string]: USHolidayInfo } = {};
+  var subTriggers: { fromKey: string; subLabel: string }[] = [];
+  var sortedKeys = Object.keys(byDate).sort();
+
+  for (var k = 0; k < sortedKeys.length; k++) {
+    var dateKey = sortedKeys[k];
+    var items = byDate[dateKey];
+    var titles: string[] = [];
+    var dayOffItems: RawKoreanHoliday[] = [];
+
+    for (var m = 0; m < items.length; m++) {
+      if (titles.indexOf(items[m].title) < 0) {
+        titles.push(items[m].title);
+      }
+      if (items[m].isDayOff) {
+        dayOffItems.push(items[m]);
+      }
+    }
+
+    map[dateKey] = {
+      title: titles.join(' · '),
+      isDayOff: dayOffItems.length > 0,
+    };
+
+    if (dayOffItems.length === 0) {
+      continue;
+    }
+
+    var p = parseDateKey(dateKey);
+    var wd = new Date(p.year, p.month - 1, p.day).getDay();
+
+    if (wd === 0) {
+      // 일요일과 겹침: 토·일 대상 및 일요일 대상(설·추석) 모두 대체공휴일 발생
+      for (var s0 = 0; s0 < dayOffItems.length; s0++) {
+        if (
+          dayOffItems[s0].subRule === 'weekend' ||
+          dayOffItems[s0].subRule === 'sunday'
+        ) {
+          subTriggers.push({ fromKey: dateKey, subLabel: dayOffItems[s0].subLabel });
+        }
+      }
+    } else if (wd === 6) {
+      // 토요일과 겹침: 국경일·부처님오신날·노동절·어린이날·성탄절 대체공휴일 발생
+      for (var s6 = 0; s6 < dayOffItems.length; s6++) {
+        if (dayOffItems[s6].subRule === 'weekend') {
+          subTriggers.push({ fromKey: dateKey, subLabel: dayOffItems[s6].subLabel });
+        }
+      }
+    } else if (dayOffItems.length > 1) {
+      // 평일에 다른 공휴일과 겹침: 겹친 추가 공휴일 수만큼 대체공휴일 발생
+      var eligible: RawKoreanHoliday[] = [];
+      for (var sw = 0; sw < dayOffItems.length; sw++) {
+        if (dayOffItems[sw].subRule !== 'none') {
+          eligible.push(dayOffItems[sw]);
+        }
+      }
+      var needed = Math.min(dayOffItems.length - 1, eligible.length);
+      for (var en = eligible.length - needed; en < eligible.length; en++) {
+        subTriggers.push({ fromKey: dateKey, subLabel: eligible[en].subLabel });
+      }
+    }
+  }
+
+  for (var st = 0; st < subTriggers.length; st++) {
+    var trig = subTriggers[st];
+    var tp = parseDateKey(trig.fromKey);
+    var cand = new Date(tp.year, tp.month - 1, tp.day + 1);
+    while (cand.getFullYear() === year) {
+      var cwd = cand.getDay();
+      var cdk = toDateKey(cand.getFullYear(), cand.getMonth() + 1, cand.getDate());
+      var existing = map[cdk];
+      if (cwd !== 0 && cwd !== 6 && (!existing || !existing.isDayOff)) {
+        map[cdk] = {
+          title: '대체공휴일(' + trig.subLabel + ')',
+          isDayOff: true,
+        };
+        break;
+      }
+      cand.setDate(cand.getDate() + 1);
+    }
+  }
+
+  return map;
 }
 
 // ============================================================================
